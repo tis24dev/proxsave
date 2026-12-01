@@ -1,6 +1,6 @@
 module github.com/tis24dev/proxsave
 
-go 1.26.11
+go 1.27.4
 
 require (
 	charm.land/bubbles/v2 v2.2.1
