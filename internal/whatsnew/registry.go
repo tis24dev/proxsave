@@ -322,6 +322,12 @@ var notes = []Note{
 			"With SET_BACKUP_PERMISSIONS=true on NFS, check the Permissions line: broken ID mapping now skips chown/chmod",
 		},
 	},
+	{
+		Version: "0.47.2",
+		Lines: []string{
+			"This release includes a collection of fixes and corrections.",
+		},
+	},
 }
 
 // LookupNotes returns the notes for versions in the half-open range (from, to], ascending by
