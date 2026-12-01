@@ -2607,9 +2607,17 @@ func (c *Collector) isClusteredPVE(ctx context.Context) (clustered bool, resultE
 				if c.config.BackupClusterConfig {
 					warn = c.logger.Warning
 				}
-				c.logger.Debug("Corosync configuration: COROSYNC_CONFIG_PATH=%s", c.config.CorosyncConfigPath)
-				c.logger.Debug("Corosync configuration: %s is a directory", path)
-				warn("COROSYNC_CONFIG_PATH - points to a directory, not to corosync.conf; reading %s", configPaths[1])
+				if strings.TrimSpace(c.config.CorosyncConfigPath) == "" {
+					// An empty variable means the default path: never blame the
+					// variable for a directory the operator did not name.
+					c.logger.Debug("Corosync configuration: COROSYNC_CONFIG_PATH is empty, default %s", path)
+					c.logger.Debug("Corosync configuration: %s is a directory", path)
+					warn("Corosync configuration - %s is a directory, not a file; reading %s", path, configPaths[1])
+				} else {
+					c.logger.Debug("Corosync configuration: COROSYNC_CONFIG_PATH=%s", c.config.CorosyncConfigPath)
+					c.logger.Debug("Corosync configuration: %s is a directory", path)
+					warn("COROSYNC_CONFIG_PATH - points to a directory, not to corosync.conf; reading %s", configPaths[1])
+				}
 				overrideIsDir = true
 				continue
 			}

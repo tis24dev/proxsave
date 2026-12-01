@@ -183,3 +183,29 @@ func TestIsClusteredPVECorosyncPathDirectoryAppearingIsNotStandalone(t *testing.
 		t.Fatalf("a path appearing at COROSYNC_CONFIG_PATH during detection must not end as standalone: clustered=%v err=%v", clustered, err)
 	}
 }
+
+func TestIsClusteredPVEEmptyCorosyncPathDoesNotBlameTheVariable(t *testing.T) {
+	collector, out, standard := newCorosyncDirCollector(t, true)
+	collector.config.CorosyncConfigPath = ""
+	collector.config.PVEConfigPath = "/etc/pve"
+	defaultPath := filepath.Join(collector.config.SystemRootPrefix, "etc", "pve", "corosync.conf")
+	if err := os.MkdirAll(defaultPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	clustered, err := collector.isClusteredPVE(context.Background())
+	if err != nil || !clustered {
+		t.Fatalf("expected clustered=true from the standard corosync.conf, got %v, %v", clustered, err)
+	}
+	log := out.String()
+	want := "Corosync configuration - " + defaultPath + " is a directory, not a file; reading " + standard
+	if countLines(log, "WARNING", want) != 1 || countLines(log, "WARNING", "") != 1 {
+		t.Fatalf("expected exactly one WARNING %q in:\n%s", want, log)
+	}
+	if strings.Contains(log, corosyncDirWarning) {
+		t.Fatalf("an empty COROSYNC_CONFIG_PATH must not be named as pointing to a directory:\n%s", log)
+	}
+	if countLines(log, "DEBUG", "Corosync configuration: COROSYNC_CONFIG_PATH is empty, default "+defaultPath) != 1 {
+		t.Fatalf("missing DEBUG evidence of the empty variable:\n%s", log)
+	}
+}
