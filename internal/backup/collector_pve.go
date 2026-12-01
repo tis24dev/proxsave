@@ -274,7 +274,7 @@ func (c *Collector) populatePVEManifest() {
 	})
 
 	// Cluster configuration.
-	record(c.effectiveCorosyncConfigPath(), c.config.BackupClusterConfig, manifestLogOpts{
+	record(c.corosyncSourcePath(), c.config.BackupClusterConfig, manifestLogOpts{
 		description:         "Corosync configuration",
 		disableHint:         "BACKUP_CLUSTER_CONFIG",
 		log:                 true,
@@ -412,7 +412,7 @@ func (c *Collector) collectPVEClusterSnapshot(ctx context.Context, clustered boo
 	}
 
 	if c.config.BackupClusterConfig {
-		corosyncPath := c.effectiveCorosyncConfigPath()
+		corosyncPath := c.corosyncSourcePath()
 		if err := c.safeCopyFile(ctx, corosyncPath, c.targetPathFor(corosyncPath), "Corosync configuration"); err != nil {
 			c.logger.Warning("Failed to copy corosync.conf: %v", err)
 		}
@@ -2838,6 +2838,18 @@ func (c *Collector) effectiveCorosyncConfigPath() string {
 		return c.systemPath(corosyncPath)
 	}
 	return filepath.Join(c.effectivePVEConfigPath(), corosyncPath)
+}
+
+// corosyncSourcePath is the corosync.conf that the dedicated copy and the PVE manifest
+// read. A COROSYNC_CONFIG_PATH naming a directory (issue 362) falls back to the file
+// under the PVE configuration path: the one the /etc/pve snapshot archives at the same
+// destination, so a standalone node stays silent and a cluster reports its real size.
+func (c *Collector) corosyncSourcePath() string {
+	path := c.effectiveCorosyncConfigPath()
+	if info, err := c.depStat(path); err == nil && info.IsDir() {
+		return filepath.Join(c.effectivePVEConfigPath(), "corosync.conf")
+	}
+	return path
 }
 
 // effectiveVzdumpConfigPath resolves the vzdump.conf source, honoring an optional

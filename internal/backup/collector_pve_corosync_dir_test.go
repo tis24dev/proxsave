@@ -209,3 +209,64 @@ func TestIsClusteredPVEEmptyCorosyncPathDoesNotBlameTheVariable(t *testing.T) {
 		t.Fatalf("missing DEBUG evidence of the empty variable:\n%s", log)
 	}
 }
+
+// collectCorosyncWithDirectoryOverride runs the PVE config snapshot, the cluster
+// snapshot and the manifest with COROSYNC_CONFIG_PATH=/etc/corosync (a directory).
+func collectCorosyncWithDirectoryOverride(t *testing.T, pveConf, standalone bool) (*Collector, string) {
+	t.Helper()
+	c := newPVECollector(t)
+	root := t.TempDir()
+	mustCoreWrite(t, filepath.Join(root, "etc/corosync/corosync.conf"), "totem { standard }\n")
+	mustCoreWrite(t, filepath.Join(root, "etc/pve/storage.cfg"), "dir: local\n")
+	if pveConf {
+		mustCoreWrite(t, filepath.Join(root, "etc/pve/corosync.conf"), "totem { pve }\n")
+	}
+	mustCoreWrite(t, filepath.Join(root, "var/lib/pve-cluster/config.db"), "db")
+	c.config.SystemRootPrefix = root
+	c.config.PVEConfigPath = "/etc/pve"
+	c.config.PVEClusterPath = "/var/lib/pve-cluster"
+	c.config.CorosyncConfigPath = "/etc/corosync"
+	c.config.BackupClusterConfig = true
+	c.standalonePVE = standalone
+	var out bytes.Buffer
+	c.logger.SetOutput(&out)
+	ctx := context.Background()
+	if err := c.collectPVEConfigSnapshot(ctx); err != nil {
+		t.Fatalf("config snapshot: %v", err)
+	}
+	if err := c.collectPVEClusterSnapshot(ctx, !standalone); err != nil {
+		t.Fatalf("cluster snapshot: %v", err)
+	}
+	c.populatePVEManifest()
+	return c, out.String()
+}
+
+func TestCorosyncDirectoryOverrideClusterRecordsTheArchivedFile(t *testing.T) {
+	c, log := collectCorosyncWithDirectoryOverride(t, true, false)
+
+	entry := c.pveManifest["etc/pve/corosync.conf"]
+	if entry.Status != StatusCollected || entry.Size != int64(len("totem { pve }\n")) {
+		t.Fatalf("manifest must describe /etc/pve/corosync.conf, got %+v", entry)
+	}
+	got, err := os.ReadFile(filepath.Join(c.tempDir, "etc/pve/corosync.conf"))
+	if err != nil || string(got) != "totem { pve }\n" {
+		t.Fatalf("archive must hold /etc/pve/corosync.conf, got %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(c.tempDir, "etc/corosync/corosync.conf")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("/etc/corosync/corosync.conf must not enter the archive (the default never stores it): %v", err)
+	}
+	if countLines(log, "INFO", "Corosync configuration: collected (14 B)") != 1 {
+		t.Fatalf("expected the collected line with its size:\n%s", log)
+	}
+}
+
+func TestCorosyncDirectoryOverrideStandaloneStaysSilent(t *testing.T) {
+	c, log := collectCorosyncWithDirectoryOverride(t, false, true)
+
+	if entry := c.pveManifest["etc/pve/corosync.conf"]; entry.Status != StatusNotFound {
+		t.Fatalf("standalone without corosync.conf must record not found, got %+v", entry)
+	}
+	if countLines(log, "WARNING", "Corosync configuration") != 0 {
+		t.Fatalf("a standalone node must not warn about Corosync configuration:\n%s", log)
+	}
+}
