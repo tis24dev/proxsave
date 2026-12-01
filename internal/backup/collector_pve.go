@@ -327,7 +327,7 @@ func (c *Collector) describePathForManifest(src, dest string, enabled bool) Mani
 		return ManifestEntry{Status: StatusSkipped}
 	}
 
-	info, err := os.Lstat(src)
+	info, err := c.depLstat(src)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ManifestEntry{Status: StatusNotFound}
@@ -2589,7 +2589,7 @@ func (c *Collector) isClusteredPVE(ctx context.Context) (clustered bool, resultE
 		if errors.Is(err, os.ErrNotExist) {
 			// A dangling Corosync symlink is residual cluster evidence, not
 			// known absence. Preserve it rather than following it to ENOENT.
-			return os.Lstat(path)
+			return c.depLstat(path)
 		}
 		return info, err
 	}

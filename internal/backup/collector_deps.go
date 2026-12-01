@@ -52,11 +52,16 @@ var (
 // paths use. RunCommand returns the two streams concatenated; it remains for callers
 // and tests that only care about the merged text, and a Collector configured with just
 // that keeps working (stderr is then folded into stdout, the pre-split behaviour).
+//
+// Lstat is the non-following stat behind the Corosync checks' ENOENT fallback and the
+// PVE manifest; nil means os.Lstat. Tests that map Stat into a temporary root map Lstat
+// the same way, so no check reads the host's own files.
 type CollectorDeps struct {
 	LookPath                    func(string) (string, error)
 	RunCommandCaptured          func(context.Context, string, ...string) ([]byte, []byte, error)
 	RunCommand                  func(context.Context, string, ...string) ([]byte, error)
 	Stat                        func(string) (os.FileInfo, error)
+	Lstat                       func(string) (os.FileInfo, error)
 	ReadFile                    func(string) ([]byte, error)
 	DetectUnprivilegedContainer func() (bool, string)
 }
