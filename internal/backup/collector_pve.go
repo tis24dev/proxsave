@@ -2594,8 +2594,25 @@ func (c *Collector) isClusteredPVE(ctx context.Context) (clustered bool, resultE
 		return info, err
 	}
 	configPaths := []string{c.effectiveCorosyncConfigPath(), c.systemPath("/etc/corosync/corosync.conf")}
-	for _, path := range configPaths {
+	// recheckPaths are the configuration paths observed as absent, rechecked
+	// before standalone is accepted.
+	recheckPaths := configPaths
+	for i, path := range configPaths {
 		if info, err := inspect(path); err == nil {
+			if i == 0 && info.IsDir() && filepath.Clean(path) != filepath.Clean(configPaths[1]) {
+				// COROSYNC_CONFIG_PATH names a directory (issue 362). It is a
+				// configuration mistake, not cluster evidence: say so and read
+				// the standard Corosync path instead of ending as unknown.
+				warn := c.logger.Debug
+				if c.config.BackupClusterConfig {
+					warn = c.logger.Warning
+				}
+				c.logger.Debug("Corosync configuration: COROSYNC_CONFIG_PATH=%s", c.config.CorosyncConfigPath)
+				c.logger.Debug("Corosync configuration: %s is a directory", path)
+				warn("COROSYNC_CONFIG_PATH - points to a directory, not to corosync.conf; reading %s", configPaths[1])
+				recheckPaths = configPaths[1:]
+				continue
+			}
 			if !info.Mode().IsRegular() {
 				return false, &pveClusterDetectionError{reason: "cannot inspect " + path, cause: syscall.EINVAL}
 			}
@@ -2750,7 +2767,7 @@ func (c *Collector) isClusteredPVE(ctx context.Context) (clustered bool, resultE
 
 	// Recheck mutable observations before suppressing any diagnostics. This is
 	// evidence about the current configuration, never proof of its history.
-	for _, path := range append(configPaths, authkey) {
+	for _, path := range append(recheckPaths, authkey) {
 		if _, err := inspect(path); err == nil {
 			return false, &pveClusterDetectionError{reason: "Corosync configuration changed"}
 		} else if !errors.Is(err, os.ErrNotExist) {
