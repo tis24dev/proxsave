@@ -343,8 +343,17 @@ func newPVECollectorWithDeps(t *testing.T, override CollectorDeps) *Collector {
 		t.Fatalf("failed to create nodes dir: %v", err)
 	}
 	collector.config.PVEConfigPath = cfgPath
+	// The collector defaults are host paths (/etc/pve/corosync.conf, /var/lib/pve-cluster);
+	// point them into the test tree so no snapshot copies a host file.
+	collector.config.CorosyncConfigPath = filepath.Join(cfgPath, "corosync.conf")
+	collector.config.PVEClusterPath = filepath.Join(cfgRoot, "pve-cluster")
 	return collector
 }
+
+// hostAuthkeyExclusion keeps CollectPVEConfigs from copying the host's
+// /etc/corosync/authkey: the cluster snapshot reads it at its real path. An excluded
+// file is only stat'ed, never opened.
+const hostAuthkeyExclusion = "/etc/corosync/authkey"
 
 // Test CollectPVEConfigs with full workflow
 func TestCollectPVEConfigsIntegration(t *testing.T) {
@@ -378,6 +387,8 @@ func TestCollectPVEConfigsIntegration(t *testing.T) {
 		t.Fatalf("failed to create node dir: %v", err)
 	}
 
+	collector.config.ExcludePatterns = []string{hostAuthkeyExclusion}
+
 	ctx := context.Background()
 	err := collector.CollectPVEConfigs(ctx)
 	if err != nil {
@@ -400,7 +411,7 @@ func TestCollectPVEConfigsPopulatesManifestSkippedForExcludedACL(t *testing.T) {
 		t.Fatalf("write user.cfg: %v", err)
 	}
 	collector.config.BackupPVEACL = true
-	collector.config.ExcludePatterns = []string{"user.cfg"}
+	collector.config.ExcludePatterns = []string{"user.cfg", hostAuthkeyExclusion}
 
 	if err := collector.CollectPVEConfigs(context.Background()); err != nil {
 		t.Fatalf("CollectPVEConfigs failed: %v", err)
@@ -803,6 +814,7 @@ func TestCollectPVEConfigsPopulatesManifestDisabledForPrivWhenACLOff(t *testing.
 		t.Fatalf("write shadow.cfg: %v", err)
 	}
 	collector.config.BackupPVEACL = false
+	collector.config.ExcludePatterns = []string{hostAuthkeyExclusion}
 
 	if err := collector.CollectPVEConfigs(context.Background()); err != nil {
 		t.Fatalf("CollectPVEConfigs failed: %v", err)
