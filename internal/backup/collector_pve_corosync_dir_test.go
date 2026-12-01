@@ -125,3 +125,61 @@ func TestIsClusteredPVECorosyncPathDirectoryKeepsStandalone(t *testing.T) {
 		t.Fatalf("expected exactly one WARNING, got %d", got)
 	}
 }
+
+func TestIsClusteredPVECorosyncPathDirectoryTurningIntoFileIsNotStandalone(t *testing.T) {
+	c, root := standaloneEvidenceCollector(t)
+	corosyncDir := filepath.Join(root, "etc", "corosync")
+	if err := os.MkdirAll(corosyncDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conf := filepath.Join(root, "conf-file")
+	mustCoreWrite(t, conf, "totem {}\n")
+	c.config.CorosyncConfigPath = corosyncDir
+	base := c.deps.Stat
+	calls := 0
+	c.deps.Stat = func(path string) (os.FileInfo, error) {
+		if path == corosyncDir {
+			calls++
+			if calls > 1 {
+				// The directory has become a regular file by the final recheck.
+				return os.Stat(conf)
+			}
+		}
+		return base(path)
+	}
+
+	clustered, err := c.isClusteredPVE(context.Background())
+	if clustered || err == nil || !strings.Contains(err.Error(), "Corosync configuration changed") {
+		t.Fatalf("a file appearing at COROSYNC_CONFIG_PATH must not end as standalone: clustered=%v err=%v", clustered, err)
+	}
+	if calls != 2 {
+		t.Fatalf("COROSYNC_CONFIG_PATH inspected %d times, want 2 (first observation and final recheck)", calls)
+	}
+}
+
+func TestIsClusteredPVECorosyncPathDirectoryAppearingIsNotStandalone(t *testing.T) {
+	c, root := standaloneEvidenceCollector(t)
+	override := filepath.Join(root, "etc", "corosync")
+	elsewhere := filepath.Join(root, "some-dir")
+	if err := os.MkdirAll(elsewhere, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.config.CorosyncConfigPath = override
+	base := c.deps.Stat
+	calls := 0
+	c.deps.Stat = func(path string) (os.FileInfo, error) {
+		if path == override {
+			calls++
+			if calls > 1 {
+				// Absent at the first observation, a directory by the final recheck.
+				return os.Stat(elsewhere)
+			}
+		}
+		return base(path)
+	}
+
+	clustered, err := c.isClusteredPVE(context.Background())
+	if clustered || err == nil || !strings.Contains(err.Error(), "Corosync configuration changed") {
+		t.Fatalf("a path appearing at COROSYNC_CONFIG_PATH during detection must not end as standalone: clustered=%v err=%v", clustered, err)
+	}
+}
