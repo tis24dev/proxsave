@@ -108,7 +108,7 @@ func TestCheckHealthcheckNotifyFilterHealthchecksOffInTheFile(t *testing.T) {
 // The block's text, as approved, from the package that owns it.
 func TestHealthcheckNotifyLines(t *testing.T) {
 	d := func(req, eff, status, reason string) HealthcheckNotifyFilter {
-		return HealthcheckNotifyFilter{Loaded: true, Decision: notifyfilter.Decision{Requested: req, Effective: eff, Status: status, Reason: reason}}
+		return HealthcheckNotifyFilter{Loaded: true, Requested: req, Effective: eff, Status: status, Reason: reason}
 	}
 	cases := []struct {
 		nf            HealthcheckNotifyFilter
@@ -122,8 +122,8 @@ func TestHealthcheckNotifyLines(t *testing.T) {
 		{d("warning", "always", notifyfilter.StatusUnknown, notifyfilter.ReasonStatusUnavailable), "NOTIFY_ON=warning", "always (Healthchecks status unavailable)"},
 		{d("warning", "always", notifyfilter.StatusReady, notifyfilter.ReasonPolicyUnconfirmed), "NOTIFY_ON=warning", "always (setting not yet applied by the server)"},
 		{d("warning", "always", notifyfilter.StatusNotTransmitting, notifyfilter.ReasonNotTransmitting), "NOTIFY_ON=warning", "always (daemon not transmitting)"},
-		{HealthcheckNotifyFilter{Loaded: true, FromDefault: true, Decision: notifyfilter.Decision{Requested: "warning", Effective: "warning"}}, "NOTIFY_ON=warning (default)", "warning"},
-		{HealthcheckNotifyFilter{Loaded: true, Invalid: true, Raw: "warnig", Decision: notifyfilter.Decision{Requested: "always", Effective: "always"}}, "NOTIFY_ON=warnig (not valid, always used)", "always"},
+		{HealthcheckNotifyFilter{Loaded: true, FromDefault: true, Requested: "warning", Effective: "warning"}, "NOTIFY_ON=warning (default)", "warning"},
+		{HealthcheckNotifyFilter{Loaded: true, Invalid: true, Raw: "warnig", Requested: "always", Effective: "always"}, "NOTIFY_ON=warnig (not valid, always used)", "always"},
 		{HealthcheckNotifyFilter{Loaded: true, Self: true}, "Self mode", "Self mode"},
 	}
 	for _, tc := range cases {

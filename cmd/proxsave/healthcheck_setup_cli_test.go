@@ -231,8 +231,8 @@ func TestRunHealthcheckSetupCLI_PrintsTheNotificationsBlock(t *testing.T) {
 		if configPath != "/cfg" || host != "https://h" || id != "123456789012" || daemon != transmitting {
 			t.Errorf("decision got config %q host %q id %q daemon %+v; want the check's own", configPath, host, id, daemon)
 		}
-		return orchestrator.HealthcheckNotifyFilter{Loaded: true, Decision: notifyfilter.Decision{Requested: "failure",
-			Effective: "always", Status: notifyfilter.StatusNotConfigured, Reason: notifyfilter.ReasonAlertsNotVerified}}
+		return orchestrator.HealthcheckNotifyFilter{Loaded: true, Requested: "failure",
+			Effective: "always", Status: notifyfilter.StatusNotConfigured, Reason: notifyfilter.ReasonAlertsNotVerified}
 	}
 	out := captureStdout(t, func() {
 		if err := runHealthcheckSetupCLI(context.Background(), bufio.NewReader(strings.NewReader("")), "/base", "/cfg", logging.NewBootstrapLogger()); err != nil {

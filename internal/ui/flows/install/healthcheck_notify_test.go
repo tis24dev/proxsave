@@ -25,8 +25,8 @@ func TestMain(m *testing.M) {
 }
 
 func decided(requested, effective, status, reason string) orchestrator.HealthcheckNotifyFilter {
-	return orchestrator.HealthcheckNotifyFilter{Loaded: true, Decision: notifyfilter.Decision{
-		Requested: requested, Effective: effective, Status: status, Reason: reason}}
+	return orchestrator.HealthcheckNotifyFilter{Loaded: true,
+		Requested: requested, Effective: effective, Status: status, Reason: reason}
 }
 
 // Every text of the block, as the maintainer approved it.

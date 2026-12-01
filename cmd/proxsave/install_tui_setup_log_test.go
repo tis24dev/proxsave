@@ -47,7 +47,7 @@ func TestLogHealthcheckSetupOutcomeRecordsWhyTheStepWasSkipped(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bootstrap, buf := captureBootstrapLog(t)
 			res := installer.HealthcheckSetupResult{
-				HealthcheckSetupBootstrap: orchestrator.HealthcheckSetupBootstrap{Eligibility: tc.eligibility},
+				Eligibility: tc.eligibility,
 			}
 			logHealthcheckSetupOutcome(bootstrap, res, nil)
 			if !strings.Contains(buf.String(), tc.want) {
@@ -61,10 +61,8 @@ func TestLogHealthcheckSetupOutcomeRecordsWhyTheStepWasSkipped(t *testing.T) {
 	t.Run("unreadable config", func(t *testing.T) {
 		bootstrap, buf := captureBootstrapLog(t)
 		logHealthcheckSetupOutcome(bootstrap, installer.HealthcheckSetupResult{
-			HealthcheckSetupBootstrap: orchestrator.HealthcheckSetupBootstrap{
-				Eligibility: orchestrator.HealthcheckSetupSkipConfigError,
-				ConfigError: "permission denied reading backup.env",
-			},
+			Eligibility: orchestrator.HealthcheckSetupSkipConfigError,
+			ConfigError: "permission denied reading backup.env",
 		}, nil)
 		if !strings.Contains(buf.String(), "permission denied reading backup.env") {
 			t.Fatalf("the config error must reach the install log, got %q", buf.String())
@@ -86,10 +84,9 @@ func TestLogHealthcheckSetupOutcomeRecordsWhyTheStepWasSkipped(t *testing.T) {
 func TestLogHealthcheckSetupOutcomeStaysSilentOnBootstrapFailure(t *testing.T) {
 	bootstrap, buf := captureBootstrapLog(t)
 	logHealthcheckSetupOutcome(bootstrap, installer.HealthcheckSetupResult{
-		HealthcheckSetupBootstrap: orchestrator.HealthcheckSetupBootstrap{
-			Eligibility: orchestrator.HealthcheckSetupSkipSelfMode,
-		},
-		Shown: true, CheckAttempts: 2,
+		Eligibility:   orchestrator.HealthcheckSetupSkipSelfMode,
+		Shown:         true,
+		CheckAttempts: 2,
 	}, errors.New("boom"))
 
 	out := buf.String()
@@ -147,10 +144,9 @@ func TestLogTelegramSetupOutcomeStandsInForASilentRelay(t *testing.T) {
 func TestLogTelegramSetupOutcomeKeepsThePartialVerdictOnFailure(t *testing.T) {
 	bootstrap, buf := captureBootstrapLog(t)
 	logTelegramSetupOutcome(bootstrap, installer.TelegramSetupResult{
-		TelegramSetupBootstrap: orchestrator.TelegramSetupBootstrap{
-			Eligibility: orchestrator.TelegramSetupSkipPersonalMode,
-		},
-		Shown: true, SkippedVerification: true,
+		Eligibility:         orchestrator.TelegramSetupSkipPersonalMode,
+		Shown:               true,
+		SkippedVerification: true,
 	}, errors.New("session died"))
 
 	out := buf.String()
