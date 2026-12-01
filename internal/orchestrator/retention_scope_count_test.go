@@ -76,8 +76,8 @@ func TestApplyStorageStatsFallsBackToTheListingWhenRetentionDidNotRun(t *testing
 // the right number came to be computed and then thrown away on every healthy run.
 func TestSyncReportsTheScopedCountWhenRetentionDeletedNothing(t *testing.T) {
 	backend := &scopeReportingStub{
-		stubStorage: stubStorage{loc: storage.LocationPrimary},
-		summary:     storage.RetentionSummary{ScopeValid: true, Owned: 5},
+		loc:     storage.LocationPrimary,
+		summary: storage.RetentionSummary{ScopeValid: true, Owned: 5},
 	}
 	adapter := &StorageAdapter{
 		backend: backend,
@@ -101,10 +101,8 @@ func TestSyncReportsTheScopedCountWhenRetentionDeletedNothing(t *testing.T) {
 // publishes exactly this, and GetStats is then the only source left.
 func TestSyncFallsBackWhenTheBackendReportsNoScope(t *testing.T) {
 	backend := &scopeReportingStub{
-		stubStorage: stubStorage{
-			loc:  storage.LocationPrimary,
-			list: []*types.BackupMetadata{{}, {}, {}},
-		},
+		loc:     storage.LocationPrimary,
+		list:    []*types.BackupMetadata{{}, {}, {}},
 		summary: storage.RetentionSummary{ScopeValid: false, Owned: 0},
 	}
 	adapter := &StorageAdapter{
@@ -145,10 +143,8 @@ func (s *deletingScopeReportingStub) ApplyRetention(context.Context, storage.Ret
 // ever surfaced: without it a retention pass that pruned logs reports as if it had not.
 func TestSyncReportsRetentionsOwnCountsWhenItDeleted(t *testing.T) {
 	backend := &deletingScopeReportingStub{
-		scopeReportingStub: scopeReportingStub{
-			stubStorage: stubStorage{loc: storage.LocationPrimary},
-			summary:     storage.RetentionSummary{ScopeValid: true, Owned: 5, BackupsDeleted: 0, LogsDeleted: 2},
-		},
+		loc:     storage.LocationPrimary,
+		summary: storage.RetentionSummary{ScopeValid: true, Owned: 5, BackupsDeleted: 0, LogsDeleted: 2},
 		deleted: 3,
 	}
 

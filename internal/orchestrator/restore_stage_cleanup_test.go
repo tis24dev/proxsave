@@ -142,9 +142,9 @@ func runSelectiveRestoreWithStage(t *testing.T, failAfterStaging bool) stageRunO
 	w.plan.NeedsPBSServices = true
 
 	runner := &stageProbeRunner{
-		FakeCommandRunner: FakeCommandRunner{Outputs: map[string][]byte{}, Errors: map[string]error{}},
-		fs:                fakeFS,
-		stageRoot:         func() string { return w.stageRoot },
+		Outputs: map[string][]byte{}, Errors: map[string]error{},
+		fs:        fakeFS,
+		stageRoot: func() string { return w.stageRoot },
 	}
 	for _, svc := range []string{"proxmox-backup-proxy", "proxmox-backup"} {
 		runner.Outputs["systemctl is-active "+svc] = []byte("inactive\n")

@@ -481,7 +481,9 @@ func initializeRunProfiling(rt *appRuntime) {
 // the caller to skip profiling (best-effort; the backup flow is never affected).
 func buildProfileDir() string {
 	profileDir := filepath.Join(profileBaseDir, "proxsave")
-	if err := os.MkdirAll(profileDir, defaultDirPerm); err != nil {
+	// 0700: heap profiles can hold memory contents of the run, and only root
+	// writes or reads them (gosec G301).
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
 		logging.Warning("Failed to create temp profile directory %s: %v", profileDir, err)
 		return ""
 	}

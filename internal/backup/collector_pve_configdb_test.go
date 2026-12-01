@@ -23,14 +23,20 @@ import (
 
 func configDBCollector(t *testing.T, deps CollectorDeps) (*Collector, string, *bytes.Buffer) {
 	t.Helper()
-	clusterDir := t.TempDir()
+	// Everything resolves under a temporary SYSTEM_ROOT_PREFIX: the cluster snapshot
+	// also reads /etc/corosync/authkey, which must never be the host's own file.
+	root := t.TempDir()
+	clusterDir := filepath.Join(root, "var", "lib", "pve-cluster")
+	if err := os.MkdirAll(clusterDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(clusterDir, "config.db"), []byte("RAW-BASE-BYTES"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	logger := logging.New(types.LogLevelDebug, false)
 	buf := &bytes.Buffer{}
 	logger.SetOutput(buf)
-	cfg := &CollectorConfig{BackupClusterConfig: true, BackupPVEACL: true, PVEClusterPath: clusterDir}
+	cfg := &CollectorConfig{BackupClusterConfig: true, BackupPVEACL: true, PVEClusterPath: "/var/lib/pve-cluster", SystemRootPrefix: root}
 	return NewCollectorWithDeps(logger, cfg, t.TempDir(), types.ProxmoxVE, false, deps), clusterDir, buf
 }
 

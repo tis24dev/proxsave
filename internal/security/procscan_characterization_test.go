@@ -96,7 +96,33 @@ func startSleeper(t *testing.T, bin string) *exec.Cmd {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
+	waitForExec(t, cmd.Process.Pid, bin)
 	return cmd
+}
+
+// waitForExec returns once /proc/<pid> shows bin as the child's exe and comm.
+// cmd.Start returns as soon as the child is inside execve, while the kernel
+// updates comm and the exe link a moment later: reading /proc before that sees
+// the parent's values (measured: 3 of 500 runs idle, 53 of 500 under load).
+func waitForExec(t *testing.T, pid int, bin string) {
+	t.Helper()
+	dir := "/proc/" + strconv.Itoa(pid)
+	comm := filepath.Base(bin)
+	if len(comm) > 15 {
+		comm = comm[:15] // TASK_COMM_LEN - 1
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		exe, exeErr := os.Readlink(dir + "/exe")
+		data, commErr := os.ReadFile(dir + "/comm")
+		if exeErr == nil && commErr == nil && exe == bin && strings.TrimSpace(string(data)) == comm {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("child %d did not finish exec of %s: exe=%q (%v) comm=%q (%v)", pid, bin, exe, exeErr, data, commErr)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestReadProcInfoCurrentProcessCharacterization(t *testing.T) {

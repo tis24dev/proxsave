@@ -536,8 +536,8 @@ func (p *PBS) findUploadedSnapshot(ctx context.Context, upload ClientResult, sta
 	named := int64(-1)
 	if m := startingBackupPattern.FindSubmatch(append(append([]byte{}, upload.Stderr...), upload.Stdout...)); m != nil {
 		name := string(m[1])
-		if i := strings.LastIndex(name, "/"); i >= 0 {
-			if at, err := time.Parse(time.RFC3339, name[i+1:]); err == nil {
+		if _, after, ok := strings.CutLast(name, "/"); ok {
+			if at, err := time.Parse(time.RFC3339, after); err == nil {
 				named = at.Unix()
 			}
 		}

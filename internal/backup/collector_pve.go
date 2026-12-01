@@ -274,7 +274,7 @@ func (c *Collector) populatePVEManifest() {
 	})
 
 	// Cluster configuration.
-	record(c.effectiveCorosyncConfigPath(), c.config.BackupClusterConfig, manifestLogOpts{
+	record(c.corosyncSourcePath(), c.config.BackupClusterConfig, manifestLogOpts{
 		description:         "Corosync configuration",
 		disableHint:         "BACKUP_CLUSTER_CONFIG",
 		log:                 true,
@@ -327,7 +327,7 @@ func (c *Collector) describePathForManifest(src, dest string, enabled bool) Mani
 		return ManifestEntry{Status: StatusSkipped}
 	}
 
-	info, err := os.Lstat(src)
+	info, err := c.depLstat(src)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ManifestEntry{Status: StatusNotFound}
@@ -412,7 +412,7 @@ func (c *Collector) collectPVEClusterSnapshot(ctx context.Context, clustered boo
 	}
 
 	if c.config.BackupClusterConfig {
-		corosyncPath := c.effectiveCorosyncConfigPath()
+		corosyncPath := c.corosyncSourcePath()
 		if err := c.safeCopyFile(ctx, corosyncPath, c.targetPathFor(corosyncPath), "Corosync configuration"); err != nil {
 			c.logger.Warning("Failed to copy corosync.conf: %v", err)
 		}
@@ -2589,13 +2589,38 @@ func (c *Collector) isClusteredPVE(ctx context.Context) (clustered bool, resultE
 		if errors.Is(err, os.ErrNotExist) {
 			// A dangling Corosync symlink is residual cluster evidence, not
 			// known absence. Preserve it rather than following it to ENOENT.
-			return os.Lstat(path)
+			return c.depLstat(path)
 		}
 		return info, err
 	}
 	configPaths := []string{c.effectiveCorosyncConfigPath(), c.systemPath("/etc/corosync/corosync.conf")}
-	for _, path := range configPaths {
+	// overrideIsDir records that COROSYNC_CONFIG_PATH was a directory; the final
+	// recheck then accepts a directory there, and still rejects a file.
+	overrideIsDir := false
+	for i, path := range configPaths {
 		if info, err := inspect(path); err == nil {
+			if i == 0 && info.IsDir() && filepath.Clean(path) != filepath.Clean(configPaths[1]) {
+				// COROSYNC_CONFIG_PATH names a directory (issue 362). It is a
+				// configuration mistake, not cluster evidence: say so and read
+				// the standard Corosync path instead of ending as unknown.
+				warn := c.logger.Debug
+				if c.config.BackupClusterConfig {
+					warn = c.logger.Warning
+				}
+				if strings.TrimSpace(c.config.CorosyncConfigPath) == "" {
+					// An empty variable means the default path: never blame the
+					// variable for a directory the operator did not name.
+					c.logger.Debug("Corosync configuration: COROSYNC_CONFIG_PATH is empty, default %s", path)
+					c.logger.Debug("Corosync configuration: %s is a directory", path)
+					warn("Corosync configuration - %s is a directory, not a file; reading %s", path, configPaths[1])
+				} else {
+					c.logger.Debug("Corosync configuration: COROSYNC_CONFIG_PATH=%s", c.config.CorosyncConfigPath)
+					c.logger.Debug("Corosync configuration: %s is a directory", path)
+					warn("COROSYNC_CONFIG_PATH - points to a directory, not to corosync.conf; reading %s", configPaths[1])
+				}
+				overrideIsDir = true
+				continue
+			}
 			if !info.Mode().IsRegular() {
 				return false, &pveClusterDetectionError{reason: "cannot inspect " + path, cause: syscall.EINVAL}
 			}
@@ -2750,8 +2775,11 @@ func (c *Collector) isClusteredPVE(ctx context.Context) (clustered bool, resultE
 
 	// Recheck mutable observations before suppressing any diagnostics. This is
 	// evidence about the current configuration, never proof of its history.
-	for _, path := range append(configPaths, authkey) {
-		if _, err := inspect(path); err == nil {
+	for i, path := range append(configPaths, authkey) {
+		if info, err := inspect(path); err == nil {
+			if i == 0 && overrideIsDir && info.IsDir() {
+				continue
+			}
 			return false, &pveClusterDetectionError{reason: "Corosync configuration changed"}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return false, &pveClusterDetectionError{reason: "cannot inspect " + path, cause: err}
@@ -2810,6 +2838,18 @@ func (c *Collector) effectiveCorosyncConfigPath() string {
 		return c.systemPath(corosyncPath)
 	}
 	return filepath.Join(c.effectivePVEConfigPath(), corosyncPath)
+}
+
+// corosyncSourcePath is the corosync.conf that the dedicated copy and the PVE manifest
+// read. A COROSYNC_CONFIG_PATH naming a directory (issue 362) falls back to the file
+// under the PVE configuration path: the one the /etc/pve snapshot archives at the same
+// destination, so a standalone node stays silent and a cluster reports its real size.
+func (c *Collector) corosyncSourcePath() string {
+	path := c.effectiveCorosyncConfigPath()
+	if info, err := c.depStat(path); err == nil && info.IsDir() {
+		return filepath.Join(c.effectivePVEConfigPath(), "corosync.conf")
+	}
+	return path
 }
 
 // effectiveVzdumpConfigPath resolves the vzdump.conf source, honoring an optional

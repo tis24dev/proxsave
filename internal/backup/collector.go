@@ -205,6 +205,13 @@ func (c *Collector) depStat(path string) (os.FileInfo, error) {
 	return statFunc(path)
 }
 
+func (c *Collector) depLstat(path string) (os.FileInfo, error) {
+	if c.deps.Lstat != nil {
+		return c.deps.Lstat(path)
+	}
+	return os.Lstat(path)
+}
+
 // systemPath resolves an absolute system path under an optional test prefix.
 // When SystemRootPrefix is empty or "/", it returns the original path.
 func (c *Collector) systemPath(path string) string {

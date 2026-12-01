@@ -26,6 +26,8 @@ func TestBuildProfileDir(t *testing.T) {
 	}
 	if fi, err := os.Stat(got); err != nil || !fi.IsDir() {
 		t.Fatalf("profile dir not created: stat err = %v", err)
+	} else if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("profile dir mode = %#o; want 0700", perm)
 	}
 
 	// MkdirAll failure (base is a regular file) -> "" so the caller skips profiling.

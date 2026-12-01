@@ -516,6 +516,7 @@ func TestIsClusteredPVE(t *testing.T) {
 		cfg.PVEConfigPath = pveDir
 		cfg.CorosyncConfigPath = ""
 		collector := NewCollector(logger, cfg, tmpDir, "pve", false)
+		collector.deps.Stat, collector.deps.Lstat = hostFreeCorosyncStats(t)
 		collector.deps.LookPath = func(string) (string, error) {
 			return "", os.ErrNotExist
 		}
@@ -542,6 +543,7 @@ func TestIsClusteredPVE(t *testing.T) {
 		cfg.PVEConfigPath = pveDir
 		cfg.CorosyncConfigPath = ""
 		collector := NewCollector(logger, cfg, tmpDir, "pve", false)
+		collector.deps.Stat, collector.deps.Lstat = hostFreeCorosyncStats(t)
 
 		clustered, err := collector.isClusteredPVE(context.Background())
 		if err != nil {

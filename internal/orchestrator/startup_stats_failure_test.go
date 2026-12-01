@@ -307,8 +307,8 @@ func TestStartupFiguresWriteWhatSyncWrites(t *testing.T) {
 					list[i] = &types.BackupMetadata{BackupFile: fmt.Sprintf("b%d", i)}
 				}
 				backend := &scopeReportingStub{
-					stubStorage: stubStorage{loc: loc, list: list},
-					summary:     storage.RetentionSummary{ScopeValid: true, Owned: f1StartupOwned},
+					loc: loc, list: list,
+					summary: storage.RetentionSummary{ScopeValid: true, Owned: f1StartupOwned},
 				}
 
 				synced := f1Stats(cfg)

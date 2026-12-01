@@ -295,6 +295,12 @@ func standaloneEvidenceCollector(t *testing.T) (*Collector, string) {
 			}
 			return os.Stat(path)
 		},
+		Lstat: func(path string) (os.FileInfo, error) {
+			if strings.HasPrefix(path, "/etc/corosync/") {
+				path = filepath.Join(root, path)
+			}
+			return os.Lstat(path)
+		},
 		RunCommand: func(_ context.Context, name string, args ...string) ([]byte, error) {
 			joined := strings.Join(args, " ")
 			if name == "pvecm" {
