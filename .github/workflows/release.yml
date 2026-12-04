@@ -87,7 +87,7 @@ jobs:
       # SETUP GO
       ########################################
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: 'go.mod'
           # Privileged job (contents: write, id-token: write): opt out of the
@@ -108,7 +108,7 @@ jobs:
       # INSTALL SYFT (for CycloneDX SBOM via GoReleaser)
       ########################################
       - name: Install Syft (for SBOM generation)
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.55.0
 
