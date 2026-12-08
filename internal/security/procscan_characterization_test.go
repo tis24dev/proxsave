@@ -2,6 +2,7 @@ package security
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -78,12 +79,19 @@ func copySleep(t *testing.T, dir, name string) string {
 // startSleeper starts bin with a long sleep and kills it at cleanup. A binary that was
 // just written can briefly fail with ETXTBSY while another goroutine of the test
 // binary forks with the write descriptor inherited, so that error is retried.
+// The child's stderr goes to a file, so a child that dies early leaves its own
+// error message for waitForExec to report.
 func startSleeper(t *testing.T, bin string) *exec.Cmd {
 	t.Helper()
+	stderr, err := os.CreateTemp(t.TempDir(), "sleeper-stderr-")
+	if err != nil {
+		t.Fatalf("create sleeper stderr file: %v", err)
+	}
+	defer func() { _ = stderr.Close() }()
 	var cmd *exec.Cmd
-	var err error
 	for range 50 {
 		cmd = exec.Command(bin, "60")
+		cmd.Stderr = stderr
 		if err = cmd.Start(); !errors.Is(err, syscall.ETXTBSY) {
 			break
 		}
@@ -96,7 +104,7 @@ func startSleeper(t *testing.T, bin string) *exec.Cmd {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
-	waitForExec(t, cmd.Process.Pid, bin)
+	waitForExec(t, cmd.Process.Pid, bin, stderr.Name())
 	return cmd
 }
 
@@ -104,7 +112,7 @@ func startSleeper(t *testing.T, bin string) *exec.Cmd {
 // cmd.Start returns as soon as the child is inside execve, while the kernel
 // updates comm and the exe link a moment later: reading /proc before that sees
 // the parent's values (measured: 3 of 500 runs idle, 53 of 500 under load).
-func waitForExec(t *testing.T, pid int, bin string) {
+func waitForExec(t *testing.T, pid int, bin, stderrPath string) {
 	t.Helper()
 	dir := "/proc/" + strconv.Itoa(pid)
 	comm := filepath.Base(bin)
@@ -119,10 +127,54 @@ func waitForExec(t *testing.T, pid int, bin string) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("child %d did not finish exec of %s: exe=%q (%v) comm=%q (%v)", pid, bin, exe, exeErr, data, commErr)
+			t.Fatalf("child %d did not finish exec of %s: exe=%q (%v) comm=%q (%v); %s",
+				pid, bin, exe, exeErr, data, commErr, childDiagnosis(pid, stderrPath))
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// childDiagnosis describes a child that never showed the expected exe: its state
+// from /proc/<pid>/stat and, for a zombie, how it ended, read from the exit_code
+// field (field 52, Linux 3.5+) without reaping it, plus whatever it wrote to stderr.
+// An exe link that stays missing while comm already shows the new name means the
+// child has no mm, which in practice is a child that already exited.
+func childDiagnosis(pid int, stderrPath string) string {
+	var b strings.Builder
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	// comm (field 2) may itself contain ") ", so the fields start after the last one.
+	var fields []string
+	if i := strings.LastIndex(string(stat), ") "); i >= 0 {
+		fields = strings.Fields(string(stat)[i+2:])
+	}
+	switch {
+	case err != nil:
+		fmt.Fprintf(&b, "stat unreadable (%v)", err)
+	case len(fields) == 0:
+		fmt.Fprintf(&b, "stat unparsable %q", stat)
+	default:
+		// fields starts at field 3 (state), so field 52 is index 49.
+		fmt.Fprintf(&b, "state=%s", fields[0])
+		if fields[0] == "Z" && len(fields) > 49 {
+			if code, convErr := strconv.Atoi(fields[49]); convErr == nil {
+				ws := syscall.WaitStatus(code)
+				switch {
+				case ws.Exited():
+					fmt.Fprintf(&b, " exited with status %d", ws.ExitStatus())
+				case ws.Signaled():
+					fmt.Fprintf(&b, " killed by signal %v (core dumped: %v)", ws.Signal(), ws.CoreDump())
+				default:
+					fmt.Fprintf(&b, " raw exit_code %d", code)
+				}
+			}
+		}
+	}
+	if out, readErr := os.ReadFile(stderrPath); readErr != nil {
+		fmt.Fprintf(&b, "; stderr unreadable (%v)", readErr)
+	} else {
+		fmt.Fprintf(&b, "; stderr=%q", out)
+	}
+	return b.String()
 }
 
 func TestReadProcInfoCurrentProcessCharacterization(t *testing.T) {
