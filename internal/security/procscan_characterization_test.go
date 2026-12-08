@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/tis24dev/proxsave/internal/safeexec"
 )
 
 // These tests pin readProcInfo as it behaves today, value by value, against what the
@@ -79,9 +81,9 @@ func copySleep(t *testing.T, dir, name string) string {
 // startSleeper starts bin with a long sleep and kills it at cleanup. A binary that was
 // just written can briefly fail with ETXTBSY while another goroutine of the test
 // binary forks with the write descriptor inherited, so that error is retried.
-// The child's stderr goes to a file, so a child that dies early leaves its own
-// error message for waitForExec to report.
-func startSleeper(t *testing.T, bin string) *exec.Cmd {
+// The child's stderr goes to a file, whose path is returned, so a child that dies
+// early leaves its own error message for the failure report.
+func startSleeper(t *testing.T, bin string) (*exec.Cmd, string) {
 	t.Helper()
 	stderr, err := os.CreateTemp(t.TempDir(), "sleeper-stderr-")
 	if err != nil {
@@ -105,7 +107,7 @@ func startSleeper(t *testing.T, bin string) *exec.Cmd {
 		_ = cmd.Wait()
 	})
 	waitForExec(t, cmd.Process.Pid, bin, stderr.Name())
-	return cmd
+	return cmd, stderr.Name()
 }
 
 // waitForExec returns once /proc/<pid> shows bin as the child's exe and comm.
@@ -132,6 +134,42 @@ func waitForExec(t *testing.T, pid int, bin, stderrPath string) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// assertChildProcInfo is assertProcInfo for a started child: on a mismatch it also
+// reports the child's state and the exe link read again both ways, through a plain
+// path and through the same os.Root handle readProcInfo uses, with every error.
+// readProcInfo drops those errors, so without this a child that died and a read
+// that failed look the same.
+func assertChildProcInfo(t *testing.T, pid int, stderrPath string, got, want procInfo) {
+	t.Helper()
+	if got == want {
+		return
+	}
+	t.Fatalf("readProcInfo = {comm:%q ppid:%d exe:%q}, want {comm:%q ppid:%d exe:%q}; %s; %s",
+		got.comm, got.ppid, got.exe, want.comm, want.ppid, want.exe,
+		exeReadEvidence(pid), childDiagnosis(pid, stderrPath))
+}
+
+// exeReadEvidence reads /proc/<pid>/exe the way the test does and the way
+// readProcInfo does, and resolves the link, keeping every error.
+func exeReadEvidence(pid int) string {
+	var b strings.Builder
+	link, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	fmt.Fprintf(&b, "path readlink=%q (%v)", link, err)
+	proc, err := safeexec.OpenProcDir(pid)
+	if err != nil {
+		fmt.Fprintf(&b, ", root open failed (%v)", err)
+		return b.String()
+	}
+	defer func() { _ = proc.Close() }()
+	rootLink, err := proc.Readlink("exe")
+	fmt.Fprintf(&b, ", root readlink=%q (%v)", rootLink, err)
+	if err == nil {
+		target, evalErr := filepath.EvalSymlinks(rootLink)
+		fmt.Fprintf(&b, ", resolved=%q (%v)", target, evalErr)
+	}
+	return b.String()
 }
 
 // childDiagnosis describes a child that never showed the expected exe: its state
@@ -197,10 +235,10 @@ func TestReadProcInfoChildCharacterization(t *testing.T) {
 		t.Fatalf("resolve temp dir: %v", err)
 	}
 	bin := copySleep(t, dir, "char-sleeper")
-	cmd := startSleeper(t, bin)
+	cmd, stderrPath := startSleeper(t, bin)
 
 	got := readProcInfo(cmd.Process.Pid)
-	assertProcInfo(t, got, procInfo{comm: "char-sleeper", ppid: os.Getpid(), exe: bin})
+	assertChildProcInfo(t, cmd.Process.Pid, stderrPath, got, procInfo{comm: "char-sleeper", ppid: os.Getpid(), exe: bin})
 }
 
 // A child whose binary was deleted after it started: the kernel reports the exe link
@@ -212,7 +250,7 @@ func TestReadProcInfoDeletedBinaryCharacterization(t *testing.T) {
 		t.Fatalf("resolve temp dir: %v", err)
 	}
 	bin := copySleep(t, dir, "char-deleted")
-	cmd := startSleeper(t, bin)
+	cmd, stderrPath := startSleeper(t, bin)
 	if err := os.Remove(bin); err != nil {
 		t.Fatalf("remove %s: %v", bin, err)
 	}
@@ -222,7 +260,7 @@ func TestReadProcInfoDeletedBinaryCharacterization(t *testing.T) {
 	}
 
 	got := readProcInfo(cmd.Process.Pid)
-	assertProcInfo(t, got, procInfo{comm: "char-deleted", ppid: os.Getpid(), exe: ""})
+	assertChildProcInfo(t, cmd.Process.Pid, stderrPath, got, procInfo{comm: "char-deleted", ppid: os.Getpid(), exe: ""})
 }
 
 // A process that already exited and was reaped yields the zero value.
