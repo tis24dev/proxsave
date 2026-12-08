@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -159,6 +160,23 @@ func TestCollectDaemonDiagnosticsInspectsScriptsWithResolvedUID(t *testing.T) {
 	}
 }
 
+// waitForResidentDaemonArgv returns once the real liveness probe accepts pid as a
+// proxsave daemon, and fails with the child's cmdline and stat after 5s.
+func waitForResidentDaemonArgv(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !probeProxsaveDaemonAlive(pid) {
+		if time.Now().After(deadline) {
+			dir := "/proc/" + strconv.Itoa(pid)
+			cmdline, cmdlineErr := os.ReadFile(dir + "/cmdline")
+			stat, statErr := os.ReadFile(dir + "/stat")
+			t.Fatalf("resident %d never showed the daemon argv: cmdline=%q (%v) stat=%q (%v)",
+				pid, cmdline, cmdlineErr, stat, statErr)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestCollectDaemonDiagnosticsComparesResidentReadyWithCurrentEmpty(t *testing.T) {
 	// Keep a live process with the daemon's argv identity for the real liveness probe.
 	resident := exec.Command("sh", "-c", "read unused", "proxsave", "--daemon")
@@ -170,6 +188,10 @@ func TestCollectDaemonDiagnosticsComparesResidentReadyWithCurrentEmpty(t *testin
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = stdin.Close(); _ = resident.Wait() })
+	// Start returns while the child is still inside execve: until the kernel switches
+	// the image, /proc/<pid>/cmdline is this test binary's argv, without "--daemon",
+	// and the probe reads the resident as dead (284 of 3000 runs under CPU load).
+	waitForResidentDaemonArgv(t, resident.Process.Pid)
 
 	origInstalled := daemonStatusUnitInstalledProbe
 	origActive := daemonStatusActiveStateProbe
