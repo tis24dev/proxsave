@@ -13,6 +13,10 @@ import (
 // test can make the read hang.
 var loadSidecarManifest = backup.LoadManifest
 
+// readBundleManifest reads the manifest inside a listed bundle; a variable so a test can
+// make the read hang.
+var readBundleManifest = manifestFromBundle
+
 // errReadsStopped is why a manifest was not read: an earlier read of this location was
 // abandoned in the run.
 var errReadsStopped = errors.New("an earlier read of this location was abandoned")

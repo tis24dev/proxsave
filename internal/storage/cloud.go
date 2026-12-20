@@ -2518,7 +2518,12 @@ func (c *CloudStorage) deleteBackupInternal(ctx context.Context, backupFile stri
 			// which holds no slash, so Base returns it whole.
 			detail := rcloneFailureDetail(msg, err)
 			c.logger.Debug("Cloud Storage: retention - failed to delete %s: %s", rel, detail)
-			logDeleteFailure(c.logger, rel, rcloneCause(msg, err))
+			if retentionBudgetSpent(ctx) {
+				// The pass budget ended this delete: the file is only postponed.
+				c.logger.Debug("Cloud Storage: retention - %s postponed, the pass budget ended: %s", rel, detail)
+			} else {
+				logDeleteFailure(c.logger, rel, rcloneCause(msg, err))
+			}
 			// rel for the same reason as the line above: Base is a no-op on a remote
 			// path, and the summary would name the same file differently from the
 			// per-file line it sits under.
@@ -3097,6 +3102,11 @@ func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.Backu
 	}
 
 	remaining := max(totalBackups-deleted, 0)
+
+	// The budget may have ended during the last deletion, with nothing left to attempt.
+	if retentionBudgetSpent(ctx) {
+		c.noteBudgetStop()
+	}
 
 	if logsRemaining, ok := computeRemaining(initialLogs, logsDeleted); ok {
 		c.logger.Debug("Cloud storage retention applied: deleted %d backups (logs deleted: %d), %d backups remaining (%d logs remaining)",

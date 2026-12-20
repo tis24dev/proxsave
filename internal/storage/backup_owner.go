@@ -780,7 +780,7 @@ func manifestOwnerFromLocalArchive(ctx context.Context, archivePath string, time
 	}
 	if strings.HasSuffix(archivePath, bundleSuffix) {
 		manifest, err := safefs.Run(ctx, "bundle-manifest-host", archivePath, timeout, func() (*backup.Manifest, error) {
-			return manifestFromBundle(archivePath)
+			return readBundleManifest(archivePath)
 		})
 		gate.note(err)
 		if err != nil || manifest == nil {
@@ -791,6 +791,7 @@ func manifestOwnerFromLocalArchive(ctx context.Context, archivePath string, time
 
 	metadataFile := archivePath + ".metadata"
 	if _, err := safefs.Stat(ctx, metadataFile, timeout); err != nil {
+		gate.note(err)
 		return "", ""
 	}
 	manifest, err := safefs.Run(ctx, "manifest-host", metadataFile, timeout, func() (*backup.Manifest, error) {

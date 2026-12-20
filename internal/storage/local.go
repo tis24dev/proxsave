@@ -269,7 +269,14 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 
 		// A FIFO, a device or a socket under a backup name (or a symlink to one) is
 		// planted: never listed and never opened.
-		if info, statErr := safefs.Stat(ctx, match, timeout); statErr == nil && plantedBackupName(info.Mode()) {
+		info, statErr := safefs.Stat(ctx, match, timeout)
+		if safefs.IsAbandoned(statErr) {
+			// A stat abandoned by its bound parks a worker on the shared limiter: the
+			// listing stops here, as the secondary one does, and the location is not read again.
+			l.reads.note(statErr)
+			return nil, statErr
+		}
+		if statErr == nil && plantedBackupName(info.Mode()) {
 			l.logger.Debug("Local storage: %s is a FIFO, device or socket, not listed as a backup", filepath.Base(match))
 			continue
 		}
@@ -346,6 +353,7 @@ func (l *LocalStorage) loadMetadata(ctx context.Context, backupFile string) (*ty
 	metadataFile := backupFile + ".metadata"
 	l.logger.Debug("Local storage: looking for sidecar metadata %s", metadataFile)
 	if _, err := safefs.Stat(ctx, metadataFile, timeout); err != nil {
+		l.reads.note(err)
 		l.logger.Debug("Local storage: sidecar metadata %s missing/inaccessible: %v", metadataFile, err)
 		return nil, err
 	}
@@ -391,7 +399,7 @@ func (l *LocalStorage) loadMetadataFromBundle(ctx context.Context, bundlePath st
 	// confined open, this function only maps the result. The two used to be separate
 	// copies and had already drifted (bundleSuffix here, the ".bundle.tar" literal
 	// there).
-	manifest, err := manifestFromBundle(bundlePath)
+	manifest, err := readBundleManifest(bundlePath)
 	if err != nil {
 		l.logger.Debug("Local storage: failed to read manifest from bundle %s: %v", bundlePath, err)
 		return nil, err
