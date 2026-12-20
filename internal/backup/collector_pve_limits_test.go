@@ -274,3 +274,54 @@ func TestPVESampleCopyNoSpaceStopsTheWalk(t *testing.T) {
 		t.Fatalf("%d copies tried after the first one ran out of space", opens)
 	}
 }
+
+// A matching name whose stat fails counts toward the limit; directories and names that
+// match no pattern do not.
+func TestPVEBackupListCountsMatchingNamesWhoseStatFails(t *testing.T) {
+	lowerLimit(t, 5)
+	r := newLimitsRun(t, false)
+	for i := range 50 {
+		sampleSymlink(t, "/nonexistent/target", filepath.Join(r.l.storage, "dump", fmt.Sprintf("v%02d.log", i)))
+	}
+	if err := r.walk(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.logs.String(), "PVE storage local: more than 5 backup files, list stopped\n") {
+		t.Fatalf("50 matching names with a failing stat did not stop the list:\n%s", r.logs.String()[:min(len(r.logs.String()), 600)])
+	}
+	if n := strings.Count(r.logs.String(), "Failed to stat"); n > 6 {
+		t.Fatalf("%d stats were tried after the limit", n)
+	}
+}
+
+func TestPVEBackupListDoesNotCountDirectoriesOrOtherNames(t *testing.T) {
+	lowerLimit(t, 3)
+	r := newLimitsRun(t, false)
+	for i := range 20 {
+		if err := os.MkdirAll(filepath.Join(r.l.storage, fmt.Sprintf("ct%02d.log", i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sampleWrite(t, filepath.Join(r.l.storage, "dump", fmt.Sprintf("other%02d.dat", i)), "x", 0o644)
+	}
+	sampleWrite(t, filepath.Join(r.l.storage, "dump", "a.log"), "x", 0o644)
+	if err := r.walk(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(r.logs.String(), "list stopped") {
+		t.Fatal("directories and non-matching names must not count")
+	}
+}
+
+// A dry run copies nothing and says nothing about space.
+func TestPVESampleWarningIsNotShownInADryRun(t *testing.T) {
+	r := newLimitsRun(t, true)
+	r.c.dryRun = true
+	fakeFree(t, 0)
+	sampleWrite(t, filepath.Join(r.l.storage, "dump", "a.log"), "x", 0o644)
+	if err := r.walk(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(r.logs.String(), "not copied") {
+		t.Fatalf("dry run warned:\n%s", r.logs.String())
+	}
+}

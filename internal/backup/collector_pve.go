@@ -1659,6 +1659,7 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 
 	var totalFiles int64
 	var totalSize int64
+	var matchedNames int64
 	// listStopped records that the walk stopped at pveStorageListLimit; samplesStopped
 	// that the sample copies stopped for lack of free space (reported once).
 	listStopped, samplesStopped := false, false
@@ -1743,10 +1744,13 @@ walk:
 			if len(matchedWriters) == 0 {
 				continue
 			}
-			if totalFiles >= int64(pveStorageListLimit) {
+			// A matching name counts before its stat: a name whose stat fails still
+			// costs a stat, and a writer can plant any number of them.
+			if matchedNames >= int64(pveStorageListLimit) {
 				listStopped = true
 				break walk
 			}
+			matchedNames++
 
 			info, err := safefs.Stat(ctx, fullPath, ioTimeout)
 			if err != nil {
@@ -1822,6 +1826,9 @@ walk:
 // *stopped and logs it, so the storage's remaining samples are not tried. A file system
 // that cannot be measured does not stop the copies.
 func (c *Collector) sampleFitsStaging(ctx context.Context, storage pveStorageEntry, size int64, ioTimeout time.Duration, stopped *bool) bool {
+	if c.dryRun {
+		return true // nothing is copied, nothing to measure
+	}
 	free, err := stagingFreeBytes(ctx, c.tempDir, ioTimeout)
 	if err != nil {
 		c.logger.Debug("Cannot measure the free space of %s, sample copies go on: %v", c.tempDir, err)
