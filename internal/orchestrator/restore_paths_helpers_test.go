@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,4 +169,80 @@ func rpHonestSource(t *testing.T) string {
 	ln("/etc/hosts", "etc/hosts.link")
 	ln("sshd_config", "etc/ssh/sshd_config.lnk")
 	return src
+}
+
+// rpChromootFS is a FakeFS that behaves like a chroot for symlinks: an absolute
+// target is stored under the fake root and read back as the logical path, so the
+// kernel never follows a test link out of the sandbox.
+type rpChrootFS struct{ *FakeFS }
+
+func (c rpChrootFS) Symlink(oldname, newname string) error {
+	if filepath.IsAbs(oldname) {
+		oldname = c.onDisk(oldname)
+	}
+	return os.Symlink(oldname, c.onDisk(newname))
+}
+
+func (c rpChrootFS) Readlink(p string) (string, error) {
+	target, err := os.Readlink(c.onDisk(p))
+	if err != nil {
+		return "", err
+	}
+	root := filepath.Clean(c.Root)
+	if target == root {
+		return "/", nil
+	}
+	if strings.HasPrefix(target, root+string(filepath.Separator)) {
+		return strings.TrimPrefix(target, root), nil
+	}
+	return target, nil
+}
+
+// rpUseChrootFS makes "/" a sandbox for the restore and returns it.
+func rpUseChrootFS(t *testing.T) rpChrootFS {
+	t.Helper()
+	rpUseRealFS(t)
+	fake := NewFakeFS()
+	t.Cleanup(func() { _ = os.RemoveAll(fake.Root) })
+	c := rpChrootFS{FakeFS: fake}
+	restoreFS = c
+	return c
+}
+
+// rpSnapshot lists every path under root with its type, mode and link target.
+func rpSnapshot(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		if rel == "." {
+			return nil
+		}
+		line := fmt.Sprintf("%s %v", rel, info.Mode())
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, _ := os.Readlink(p)
+			line += " -> " + target
+		} else if info.Mode().IsRegular() {
+			data, _ := os.ReadFile(p)
+			line += fmt.Sprintf(" %q", data)
+		}
+		out = append(out, line)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return out
+}
+
+// rpWriteTarInto stores a hand-built archive inside the sandbox and returns its logical path.
+func rpWriteTarInto(t *testing.T, fs rpChrootFS, entries []rpEntry) string {
+	t.Helper()
+	if err := fs.WriteFile("/backup.tar", rpTarBytes(t, entries), 0o600); err != nil {
+		t.Fatalf("write archive: %v", err)
+	}
+	return "/backup.tar"
 }

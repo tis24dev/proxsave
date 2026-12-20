@@ -4,7 +4,9 @@ package orchestrator
 import (
 	"archive/tar"
 	"errors"
+	"fmt"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -168,4 +170,171 @@ func stopOnUnsafeRestoreEntries(entries []restoreArchiveEntry, legacyPrefix stri
 		logger.Info("  %d more", total-len(listed))
 	}
 	return errUnsafeRestoreArchive
+}
+
+// canonicalRestoreEntryName is the one spelling of a tar name that every restore
+// decision (skip policy, category filter, hardlink check) and the write use. It
+// keeps the leading "./" or "/" and a trailing "/" of the name, so an honest name
+// reads as before, and cleans the rest. A name with a ".." segment is refused: the
+// backup never writes one, and its cleaned form names another path than the one
+// the filters see. A name that is empty or only a root marker comes back as is.
+func canonicalRestoreEntryName(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if hasDotDotSegment(s) {
+		return "", fmt.Errorf("illegal path: %s", raw)
+	}
+	lead, rest := "", s
+	switch {
+	case strings.HasPrefix(s, "./"):
+		lead, rest = "./", s[2:]
+	case strings.HasPrefix(s, "/"):
+		lead, rest = "/", s
+	}
+	clean := strings.TrimLeft(path.Clean(rest), "/")
+	if clean == "" || clean == "." {
+		return raw, nil
+	}
+	if strings.HasSuffix(s, "/") {
+		clean += "/"
+	}
+	return lead + clean, nil
+}
+
+// extractedLinks tracks the symlinks one extraction created, by cleaned name, with
+// the name each was stored under. A link restored from the backup is a leaf:
+// nothing is written through it.
+type extractedLinks map[string]string
+
+// through returns the extracted symlink an entry would act through: one of its
+// parents, itself when it is a directory, and for a hardlink the link name or any
+// parent of it. It returns "" when the entry stays clear of them.
+func (l extractedLinks) through(h *tar.Header) string {
+	if len(l) == 0 {
+		return ""
+	}
+	hit := func(name string, includeSelf bool) string {
+		clean := restoreEntryCleanName(name)
+		if clean == "" {
+			return ""
+		}
+		for _, anc := range properAncestors(clean) {
+			if stored, ok := l[anc]; ok {
+				return stored
+			}
+		}
+		if stored, ok := l[clean]; ok && includeSelf {
+			return stored
+		}
+		return ""
+	}
+	if via := hit(h.Name, h.Typeflag == tar.TypeDir); via != "" {
+		return via
+	}
+	if h.Typeflag == tar.TypeLink {
+		return hit(h.Linkname, true)
+	}
+	return ""
+}
+
+// record notes a written entry: a symlink becomes a leaf to protect, anything
+// else written under that name replaces it.
+func (l extractedLinks) record(h *tar.Header) {
+	clean := restoreEntryCleanName(h.Name)
+	if clean == "" {
+		return
+	}
+	if h.Typeflag == tar.TypeSymlink {
+		l[clean] = h.Name
+		return
+	}
+	delete(l, clean)
+}
+
+// canonicalizeRestoreHeader rewrites the name of a header, and the link name of a
+// hardlink, to their canonical spelling. It refuses a ".." segment in either.
+func canonicalizeRestoreHeader(header *tar.Header) error {
+	name, err := canonicalRestoreEntryName(header.Name)
+	if err != nil {
+		return err
+	}
+	if header.Typeflag == tar.TypeLink {
+		if hasDotDotSegment(header.Linkname) {
+			return fmt.Errorf("illegal path: %s", header.Name)
+		}
+		link, err := canonicalRestoreEntryName(header.Linkname)
+		if err != nil {
+			return err
+		}
+		header.Linkname = link
+	}
+	header.Name = name
+	return nil
+}
+
+// restoreEntryResolvedName returns the archive-relative name an entry really lands
+// at once the symlinks the host already has are followed: in its parent
+// directories, and in the name itself when followLast is set. moved is false when
+// that is the name it already has, or when it cannot be worked out.
+func restoreEntryResolvedName(destRoot, name string, followLast bool) (resolved string, moved bool) {
+	sanitized, err := normalizeRestoreEntryName(name)
+	if err != nil {
+		return "", false
+	}
+	_, canonicalRoot, err := prepareRootPathsFS(restoreFS, destRoot)
+	if err != nil {
+		return "", false
+	}
+	lexical := filepath.Join(canonicalRoot, filepath.FromSlash(sanitized))
+	var landed string
+	if followLast {
+		landed, err = resolvePathWithinRootFS(restoreFS, destRoot, lexical)
+	} else {
+		var parent string
+		parent, err = resolvePathWithinRootFS(restoreFS, destRoot, filepath.Dir(lexical))
+		landed = filepath.Join(parent, filepath.Base(lexical))
+	}
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(canonicalRoot, landed)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == sanitized {
+		return "", false
+	}
+	return rel, true
+}
+
+// hardlinkTargetAllowed reports whether a hardlink may alias link in a selective
+// restore: the target belongs to a selected category by its name, and still does
+// at the path it really resolves to when a host symlink is on the way. A category
+// path behind the same host symlink (a merged /usr, /lib -> usr/lib) counts.
+func hardlinkTargetAllowed(destRoot, link string, categories []Category) bool {
+	if !restoreEntryMatchesCategories(link, categories) {
+		return false
+	}
+	resolved, moved := restoreEntryResolvedName(destRoot, link, false)
+	if !moved || restoreEntryMatchesCategories(resolved, categories) {
+		return true
+	}
+	for _, cat := range categories {
+		for _, p := range cat.Paths {
+			if p == "" || strings.ContainsAny(p, "*?[") {
+				continue
+			}
+			rp, ok := restoreEntryResolvedName(destRoot, p, true)
+			if !ok {
+				continue
+			}
+			if strings.HasSuffix(p, "/") {
+				rp += "/"
+			}
+			if PathMatchesCategory(resolved, Category{Paths: []string{rp}}) {
+				return true
+			}
+		}
+	}
+	return false
 }

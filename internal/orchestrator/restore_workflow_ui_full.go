@@ -4,6 +4,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -153,10 +154,11 @@ func matchesAnyArchivePrefix(clean string, paths []string) bool {
 	return false
 }
 
-// normalizeArchiveEntryPath strips the "./" and "/" prefixes tar entries and category
-// paths carry, so the two can be compared.
+// normalizeArchiveEntryPath returns the cleaned archive-relative form of a tar entry
+// or category path, without the "./" and "/" prefixes, so the two can be compared
+// and a skip decision sees the path the write uses.
 func normalizeArchiveEntryPath(name string) string {
-	clean := strings.TrimPrefix(strings.TrimSpace(name), "./")
+	clean := path.Clean("/" + strings.TrimSpace(filepath.ToSlash(name)))
 	return strings.TrimPrefix(clean, "/")
 }
 

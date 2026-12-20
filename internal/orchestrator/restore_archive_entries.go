@@ -27,6 +27,16 @@ func extractTarEntry(tarReader *tar.Reader, header *tar.Header, destRoot string,
 	if err != nil {
 		return err
 	}
+	if !skip {
+		// The guards also hold for the path the entry really reaches when a parent
+		// directory is a symlink the host already has.
+		if guarded := resolvedGuardTarget(target, cleanDestRoot); guarded != target {
+			skip, err = shouldSkipRestoreEntryTarget(header, guarded, cleanDestRoot, logger)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	if skip {
 		return nil
 	}
@@ -37,6 +47,20 @@ func extractTarEntry(tarReader *tar.Reader, header *tar.Header, destRoot string,
 	}
 
 	return extractTypedTarEntry(tarReader, header, target, cleanDestRoot, logger)
+}
+
+// resolvedGuardTarget returns target with the symlinks of its parent directories
+// followed, for the guards that only apply to a destination of "/". It returns
+// target itself when nothing moves or the parent cannot be resolved.
+func resolvedGuardTarget(target, cleanDestRoot string) string {
+	if cleanDestRoot != string(os.PathSeparator) {
+		return target
+	}
+	parent, err := resolvePathWithinRootFS(restoreFS, cleanDestRoot, filepath.Dir(target))
+	if err != nil {
+		return target
+	}
+	return filepath.Join(parent, filepath.Base(target))
 }
 
 func shouldSkipRestoreEntryTarget(header *tar.Header, target, cleanDestRoot string, logger *logging.Logger) (bool, error) {

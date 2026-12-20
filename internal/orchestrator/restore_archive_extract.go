@@ -183,6 +183,8 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 	// a pre-existing live symlink an out-of-scope or malicious manifest entry points at.
 	// Built for full restore too (not just selective) so restore-to-/ is protected.
 	extractedSet := map[string]bool{}
+	// The symlinks this run created: each is a leaf nothing is written through.
+	links := extractedLinks{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return stats, extractedSet, err
@@ -210,6 +212,14 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 			}
 		}
 
+		// One spelling of the name for every decision below and for the write.
+		rawName := header.Name
+		if err := canonicalizeRestoreHeader(header); err != nil {
+			opts.logger.Warning("Failed to extract %s: %v", rawName, err)
+			stats.filesFailed++
+			continue
+		}
+
 		if skipRestoreArchiveEntry(header, opts, selectiveMode, extractionLog, &stats) {
 			continue
 		}
@@ -218,11 +228,27 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 		// (e.g. an in-category name aliasing /etc/shadow) is never legitimate, so
 		// refuse it. Symlinks are intentionally NOT constrained this way: their
 		// targets legitimately point outside the category.
-		if selectiveMode && header.Typeflag == tar.TypeLink && !restoreEntryMatchesCategories(header.Linkname, opts.categories) {
+		if selectiveMode && header.Typeflag == tar.TypeLink && !hardlinkTargetAllowed(opts.destRoot, header.Linkname, opts.categories) {
 			opts.logger.Warning("Refusing hardlink %s: target %s is outside the selected categories", header.Name, header.Linkname)
 			stats.filesFailed++
 			extractionLog.recordSkipped(header.Name, "hardlink target outside selected categories")
 			continue
+		}
+		// A symlink restored from the backup is a leaf: an entry that would go
+		// through it, or alias it, is refused and counted as failed.
+		if via := links.through(header); via != "" {
+			opts.logger.Warning("Failed to extract %s: %s is a symlink from this backup", header.Name, via)
+			stats.filesFailed++
+			continue
+		}
+		// The skip policy also holds for the path the entry really reaches when a
+		// parent directory is a symlink the host already has.
+		if opts.skipFn != nil && !isDedupManifestEntry(header.Name) {
+			if resolved, moved := restoreEntryResolvedName(opts.destRoot, header.Name, false); moved && opts.skipFn(resolved) {
+				stats.filesSkipped++
+				extractionLog.recordSkipped(header.Name, "skipped by restore policy")
+				continue
+			}
 		}
 		if err := extractTarEntry(tarReader, header, opts.destRoot, opts.logger); err != nil {
 			opts.logger.Warning("Failed to extract %s: %v", header.Name, err)
@@ -230,6 +256,7 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 			continue
 		}
 
+		links.record(header)
 		stats.filesExtracted++
 		extractedSet[dedupCleanArchivePath(header.Name)] = true
 		extractionLog.recordRestored(header.Name)
