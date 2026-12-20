@@ -53,6 +53,14 @@ func registerNotificationSecrets(logger *logging.Logger, cfg *config.Config) {
 			logger.RegisterSecret(ep.Auth.Token)
 			logger.RegisterSecret(ep.Auth.Secret)
 			logger.RegisterSecret(ep.Auth.Pass)
+			// Custom header values are credentials whatever the header is called: the
+			// whole value and each word of it ("Bearer <token>") are masked everywhere.
+			for _, value := range ep.Headers {
+				logger.RegisterSecret(value)
+				for word := range strings.FieldsSeq(value) {
+					logger.RegisterSecret(word)
+				}
+			}
 		}
 	}
 }

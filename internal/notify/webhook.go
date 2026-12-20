@@ -391,7 +391,8 @@ func (w *WebhookNotifier) sendToEndpoint(ctx context.Context, endpoint config.We
 					continue
 				}
 				req.Header.Set(k, v)
-				w.logger.Debug("  Custom header: %s = %s", k, maskHeaderValue(k, v))
+				// A custom header carries a credential whatever its name: only the name is logged.
+				w.logger.Debug("  Custom header: %s (value not logged)", k)
 			}
 		}
 
@@ -409,7 +410,15 @@ func (w *WebhookNotifier) sendToEndpoint(ctx context.Context, endpoint config.We
 
 		// Log final request headers (masked)
 		w.logger.Debug("Final request headers:")
+		custom := make(map[string]struct{}, len(endpoint.Headers))
+		for k := range endpoint.Headers {
+			custom[http.CanonicalHeaderKey(strings.TrimSpace(k))] = struct{}{}
+		}
 		for k := range req.Header {
+			if _, isCustom := custom[k]; isCustom {
+				w.logger.Debug("  %s (custom, value not logged)", k)
+				continue
+			}
 			w.logger.Debug("  %s: %s", k, maskHeaderValue(k, req.Header.Get(k)))
 		}
 
