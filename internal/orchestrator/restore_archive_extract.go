@@ -253,13 +253,6 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 			stats.filesFailed++
 			continue
 		}
-		// The directory the entry is written into must still be a selected one once
-		// the symlinks the host has are followed.
-		if selectiveMode && !isDedupManifestEntry(header.Name) && !entryParentAllowed(opts.destRoot, header.Name, opts.categories) {
-			stats.filesSkipped++
-			extractionLog.recordSkipped(header.Name, "does not match any selected category")
-			continue
-		}
 		// The skip policy also holds for the path the entry really reaches when a
 		// parent directory is a symlink the host already has.
 		if opts.skipFn != nil && !isDedupManifestEntry(header.Name) {

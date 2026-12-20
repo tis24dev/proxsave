@@ -220,8 +220,8 @@ func TestExtract_HostSymlinkParentIsJudgedOnTheResolvedPath(t *testing.T) {
 	if rpExists(filepath.Join(fs.Root, "etc", "proxmox-backup", "user.cfg")) {
 		t.Fatal("the PBS raw-file guard was bypassed through a host symlink")
 	}
-	if rpExists(filepath.Join(fs.Root, "etc", "proxmox-backup", "other.cfg")) {
-		t.Fatal("an entry left the selected categories through a host symlink")
+	if !rpExists(filepath.Join(fs.Root, "etc", "proxmox-backup", "other.cfg")) {
+		t.Fatal("an honest entry below a host symlink must still be restored")
 	}
 }
 
@@ -536,24 +536,31 @@ func TestExtract_RefusalNamesTheSymlinkAsStoredInTheArchive(t *testing.T) {
 	}
 }
 
-// The category check also holds for the directory a host symlink leads to.
-func TestExtract_EntryBelowAHostSymlinkLeadingOutOfTheCategoriesIsSkipped(t *testing.T) {
+// A host symlink is the operator's (a moved /var/lib/ceph): entries are written
+// through it, restored and logged as such, even where it leads outside every category.
+func TestExtract_CategoryPathThatIsAHostSymlinkIsWrittenThrough(t *testing.T) {
 	rpUseRealFS(t)
 	root := rpRoot(t)
-	rpMkdirs(t, root, "etc/ssh", "etc/cron.d")
-	if err := os.Symlink(filepath.Join(root, "etc", "cron.d"), filepath.Join(root, "etc", "ssh", "h")); err != nil {
+	rpMkdirs(t, root, "etc", "mnt/disk")
+	if err := os.Symlink(filepath.Join(root, "mnt", "disk"), filepath.Join(root, "etc", "ceph")); err != nil {
 		t.Fatal(err)
 	}
-	archive := rpWriteTar(t, []rpEntry{rpFile("./etc/ssh/h/evil", "pwn"), rpFile("./etc/ssh/ok", "ok")})
-	cat := rpCustomCategory("ssh", "./etc/ssh/")
-	if _, err := rpSelective(t, archive, root, []Category{cat}, false); err != nil {
-		t.Fatal(err)
+	archive := rpWriteTar(t, []rpEntry{rpFile("./etc/ceph/a.conf", "a"), rpFile("./etc/ceph/b.conf", "b")})
+	cat := rpCustomCategory("ceph", "./etc/ceph/")
+	logPath, err := rpSelective(t, archive, root, []Category{cat}, true)
+	if err != nil {
+		t.Fatalf("an honest restore through a host symlink failed: %v", err)
 	}
-	if rpExists(filepath.Join(root, "etc", "cron.d", "evil")) {
-		t.Fatal("an entry left the selected categories through a host symlink")
+	for _, n := range []string{"a.conf", "b.conf"} {
+		if !rpExists(filepath.Join(root, "mnt", "disk", n)) {
+			t.Fatalf("%s did not land behind the host symlink", n)
+		}
 	}
-	if !rpExists(filepath.Join(root, "etc", "ssh", "ok")) {
-		t.Fatal("the honest entry was not restored")
+	logData, _ := os.ReadFile(logPath)
+	for _, want := range []string{"RESTORED: ./etc/ceph/a.conf\n", "Total files extracted: 2\n", "Total files failed: 0\n"} {
+		if !strings.Contains(string(logData), want) {
+			t.Fatalf("log lacks %q:\n%s", want, logData)
+		}
 	}
 }
 

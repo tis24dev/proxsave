@@ -366,13 +366,6 @@ func resolvedNameAllowed(destRoot, resolved string, categories []Category) bool 
 	return false
 }
 
-// entryParentAllowed reports whether the directory a selected entry is written
-// into, once host symlinks are followed, still belongs to a selected category.
-func entryParentAllowed(destRoot, name string, categories []Category) bool {
-	resolved, moved := restoreEntryResolvedName(destRoot, name, false)
-	return !moved || resolvedNameAllowed(destRoot, resolved, categories)
-}
-
 // hardlinkSource resolves the source of a hardlink the way extractHardlink does,
 // the last component followed, and returns the path the link call will receive.
 // ok is false when it cannot be resolved; extractHardlink then reports why.
