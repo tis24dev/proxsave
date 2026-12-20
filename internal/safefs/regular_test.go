@@ -223,3 +223,42 @@ func TestResolveHeldChildJudgesOnlyTheChild(t *testing.T) {
 		t.Fatal("a link in the parent path was judged")
 	}
 }
+
+// A symlink at the child's name that cannot be resolved reads as it did when the folder was
+// made with MkdirAll: "mkdir <dir>: file exists", whatever made the link unusable.
+func TestResolveHeldChildUnusableLinkKeepsTheMkdirCause(t *testing.T) {
+	closed := func(t *testing.T) string {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads every folder")
+		}
+		dir := filepath.Join(t.TempDir(), "closed")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		return dir
+	}
+	for name, target := range map[string]func(t *testing.T, root string) string{
+		"dangling absolute link": func(*testing.T, string) string { return "/nonexistent-proxsave-target" },
+		"dangling relative link": func(*testing.T, string) string { return "missing" },
+		"link loop":              func(*testing.T, string) string { return "daemon" },
+		"link below a folder without access": func(t *testing.T, _ string) string {
+			return filepath.Join(closed(t), "x")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Symlink(target(t, root), filepath.Join(root, "daemon")); err != nil {
+				t.Fatal(err)
+			}
+			_, err := ResolveHeldChild(root, "daemon", 0o755)
+			want := "mkdir " + filepath.Join(root, "daemon") + ": file exists"
+			if err == nil || err.Error() != want {
+				t.Fatalf("err = %v, want %q", err, want)
+			}
+		})
+	}
+}

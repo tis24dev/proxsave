@@ -227,3 +227,18 @@ func TestInitializeRunLogFileConfinesOtherSpellingsOfTheDaemonDir(t *testing.T) 
 		})
 	}
 }
+
+// A link at LOG_PATH/daemon that cannot be resolved prints the cause the folder creation
+// gave before: the name exists. Only a link that leaves the share has its own line.
+func TestInitializeRunLogFileDanglingDaemonLinkReadsFileExists(t *testing.T) {
+	logPath := t.TempDir()
+	daemon := filepath.Join(logPath, "daemon")
+	if err := os.Symlink(filepath.Join(logPath, "missing"), daemon); err != nil {
+		t.Fatal(err)
+	}
+	warnings, logFile := runDaemonLog(t, logPath, daemon)
+	want := "Failed to create log directory " + daemon + ": mkdir " + daemon + ": file exists"
+	if logFile != "" || !strings.Contains(warnings, want) {
+		t.Fatalf("log %q, warnings %q, want %q", logFile, warnings, want)
+	}
+}

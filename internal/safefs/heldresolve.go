@@ -121,7 +121,9 @@ func ResolveHeldDir(dir string) (*HeldDir, error) {
 // rule of ResolveHeldDir, and creates it (perm) when it is not there. Only name is judged:
 // parentPath is the operator's configuration, resolved as it always was, and a link in it
 // never makes the result leave the share. A name that is a file reads as
-// "mkdir <parentPath>/<name>: not a directory", the cause MkdirAll gave.
+// "mkdir <parentPath>/<name>: not a directory" and a link that cannot be resolved (dangling,
+// a loop, below a folder without access) as "mkdir <parentPath>/<name>: file exists": the
+// causes MkdirAll gave.
 func ResolveHeldChild(parentPath, name string, perm os.FileMode) (*HeldDir, error) {
 	full := filepath.Join(parentPath, name)
 	parent, err := ResolveHeldDir(parentPath)
@@ -143,7 +145,23 @@ func ResolveHeldChild(parentPath, name string, perm os.FileMode) (*HeldDir, erro
 	if errors.Is(err, ErrNotADirectory) {
 		return nil, &os.PathError{Op: "mkdir", Path: full, Err: syscall.ENOTDIR}
 	}
+	if err != nil && isSymlinkAt(parent, name) {
+		// MkdirAll found a link it could not use and answered that the name exists.
+		return nil, &os.PathError{Op: "mkdir", Path: full, Err: syscall.EEXIST}
+	}
 	return held, err
+}
+
+// isSymlinkAt reports whether name, a component of the held directory dir, is a symlink.
+func isSymlinkAt(dir *HeldDir, name string) bool {
+	fd, err := heldOpenat(dir.Fd(), name, heldNameFlags, 0)
+	runtime.KeepAlive(dir)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	var st syscall.Stat_t
+	return syscall.Fstat(fd, &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFLNK
 }
 
 // resolveHeldFrom walks pending from the held directory cur, which it owns: closed on every
