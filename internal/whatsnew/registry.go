@@ -334,6 +334,15 @@ var notes = []Note{
 			"This release includes a collection of fixes and corrections.",
 		},
 	},
+	{
+		Version: "0.47.4",
+		Lines: []string{
+			"This release includes a collection of fixes and corrections.",
+		},
+		Actions: []string{
+			"If cloud retention logs \"Deletion stopped after\", raise RCLONE_TIMEOUT_OPERATION in backup.env to finish in one run",
+		},
+	},
 }
 
 // LookupNotes returns the notes for versions in the half-open range (from, to], ascending by
