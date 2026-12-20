@@ -1,7 +1,6 @@
 package safefs
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -136,10 +135,9 @@ func TestOpenRegularFifoWithAReaderIsStillRefused(t *testing.T) {
 	}
 }
 
-func TestOpenDirUnderRoot(t *testing.T) {
-	ctx := context.Background()
+func TestResolveHeldChild(t *testing.T) {
 	root := t.TempDir()
-	d, err := OpenDirUnderRoot(ctx, root, "daemon", 0o755, time.Second)
+	h, err := ResolveHeldChild(root, "daemon", 0o755)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -151,15 +149,12 @@ func TestOpenDirUnderRoot(t *testing.T) {
 	if err := os.Symlink(out, filepath.Join(root, "daemon")); err != nil {
 		t.Fatal(err)
 	}
-	f, err := OpenRegularAt(d, "log", "configured/path", os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := OpenRegularAt(h.File, "log", "configured/path", os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatalf("OpenRegularAt: %v", err)
 	}
 	_ = f.Close()
-	_ = d.Close()
-	if f.Name() != "configured/path" {
-		t.Errorf("file named %q", f.Name())
-	}
+	h.Close()
 	if _, err := os.Stat(filepath.Join(root, "moved", "log")); err != nil {
 		t.Errorf("not created in the held directory: %v", err)
 	}
@@ -167,69 +162,64 @@ func TestOpenDirUnderRoot(t *testing.T) {
 		t.Errorf("outside directory got %v", entries)
 	}
 
+	// An existing directory is opened, a local link is followed.
 	root2 := t.TempDir()
-	d2, err := OpenDirUnderRoot(ctx, root2, "daemon", 0o755, time.Second)
-	if err != nil {
+	for i := 0; i < 2; i++ {
+		d, err := ResolveHeldChild(root2, "daemon", 0o755)
+		if err != nil || d.LeavesShare {
+			t.Fatalf("daemon: %v leaves=%v", err, d != nil && d.LeavesShare)
+		}
+		d.Close()
+	}
+	if err := os.Symlink(out, filepath.Join(root2, "local")); err != nil {
 		t.Fatal(err)
 	}
-	_ = d2.Close()
-	if d3, err := OpenDirUnderRoot(ctx, root2, "daemon", 0o755, time.Second); err != nil {
-		t.Fatalf("existing directory: %v", err)
-	} else {
-		_ = d3.Close()
+	d, err := ResolveHeldChild(root2, "local", 0o755)
+	if err != nil || d.LeavesShare {
+		t.Fatalf("local link: %v", err)
 	}
-
-	if err := os.Symlink(out, filepath.Join(root2, "esc")); err != nil {
-		t.Fatal(err)
-	}
-	if d4, err := OpenDirUnderRoot(ctx, root2, "esc", 0o755, time.Second); err == nil {
-		_ = d4.Close()
-		t.Fatal("a symlink leaving the root was accepted")
-	}
+	d.Close()
 }
 
-// A file where the folder belongs gives the cause MkdirAll gave: "mkdir <path>: not a directory".
-func TestOpenDirUnderRootFileInPlaceOfTheFolder(t *testing.T) {
+// A file where the folder belongs gives the cause MkdirAll gave.
+func TestResolveHeldChildFileInPlaceOfTheFolder(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "daemon"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := OpenDirUnderRoot(context.Background(), root, "daemon", 0o755, time.Second)
+	_, err := ResolveHeldChild(root, "daemon", 0o755)
 	want := "mkdir " + filepath.Join(root, "daemon") + ": not a directory"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
 	}
 }
 
-// The folder that was checked is the folder that is returned: a name swapped for a link to
-// another folder after the check changes nothing for the descriptor.
-func TestOpenDirUnderRootReturnsTheCheckedDirectoryWhateverHappensToTheName(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
-	prev := dirChecked
-	t.Cleanup(func() { dirChecked = prev })
-	dirChecked = func() {
-		if err := os.Rename(filepath.Join(root, "daemon"), filepath.Join(root, "daemon.moved")); err != nil {
-			t.Error(err)
-		}
-		if err := os.Symlink(outside, filepath.Join(root, "daemon")); err != nil {
-			t.Error(err)
-		}
+// Only the child is judged: a link in the parent path never makes the result leave the share.
+func TestResolveHeldChildJudgesOnlyTheChild(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	d, err := OpenDirUnderRoot(context.Background(), root, "daemon", 0o755, time.Second)
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(SetHeldProbesForTest(
+		func(int) (bool, error) { return true, nil },
+		func(fd int) (uint64, error) {
+			p, _ := os.Readlink(ProcFdPath(uintptr(fd)))
+			if p == base {
+				return 1, nil
+			}
+			return 2, nil
+		}))
+	h, err := ResolveHeldChild(link, "daemon", 0o755)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = d.Close() }()
-	got, err := d.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := os.Stat(filepath.Join(root, "daemon.moved"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(got, want) {
-		t.Fatal("the returned descriptor is not the directory that was checked")
+	defer h.Close()
+	if h.LeavesShare {
+		t.Fatal("a link in the parent path was judged")
 	}
 }

@@ -1,12 +1,10 @@
 package safefs
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
-	"time"
 )
 
 // ErrNotRegular is the cause an open reports for an entry that is not a regular file: a
@@ -109,45 +107,4 @@ func openRegularAt(dir *os.File, base, path string, flag int, perm os.FileMode) 
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(fd), path), nil
-}
-
-// dirChecked is a test hook called once the folder has been checked, before it is returned.
-var dirChecked = func() {}
-
-// OpenDirUnderRoot creates the directory name directly under root (an existing directory)
-// when it is not there, and returns it held open. A name that leaves root (an entry another
-// host replaced by a symlink to a directory elsewhere) is refused. It goes through an
-// *os.Root on root, bounded by timeout like every call here. The caller opens files
-// relative to the returned directory (OpenRegularAt) so that the directory that was
-// checked is the directory that is written to, whatever happens to the name afterwards,
-// and closes it.
-func OpenDirUnderRoot(ctx context.Context, root, name string, perm os.FileMode, timeout time.Duration) (*os.File, error) {
-	return Run(ctx, "opendir", filepath.Join(root, name), timeout, func() (*os.File, error) {
-		r, err := os.OpenRoot(root)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = r.Close() }()
-		full := filepath.Join(root, name)
-		if err := r.Mkdir(name, perm); err != nil && !errors.Is(err, os.ErrExist) {
-			cause := err
-			var pe *os.PathError
-			if errors.As(err, &pe) {
-				cause = pe.Err
-			}
-			return nil, &os.PathError{Op: "mkdir", Path: full, Err: cause}
-		}
-		sub, err := r.OpenRoot(name) // refuses a symlink that leaves root
-		if err != nil {
-			// os.Root words the cause itself, without the errno: match its text.
-			if pe := (*os.PathError)(nil); errors.As(err, &pe) && pe.Err.Error() == syscall.ENOTDIR.Error() {
-				// A file where the folder belongs: the cause MkdirAll gave.
-				return nil, &os.PathError{Op: "mkdir", Path: full, Err: syscall.ENOTDIR}
-			}
-			return nil, err
-		}
-		defer func() { _ = sub.Close() }()
-		dirChecked()
-		return sub.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	})
 }

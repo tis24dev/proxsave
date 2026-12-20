@@ -111,6 +111,38 @@ func ResolveHeldDir(dir string) (*HeldDir, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: dir, Err: err}
 	}
+	return resolveHeldFrom(cur, trail, splitPathComponents(dir))
+}
+
+// ResolveHeldChild resolves name, one component below the directory parentPath, with the
+// rule of ResolveHeldDir, and creates it (perm) when it is not there. Only name is judged:
+// parentPath is the operator's configuration, resolved as it always was, and a link in it
+// never makes the result leave the share. A name that is a file reads as
+// "mkdir <parentPath>/<name>: not a directory", the cause MkdirAll gave.
+func ResolveHeldChild(parentPath, name string, perm os.FileMode) (*HeldDir, error) {
+	full := filepath.Join(parentPath, name)
+	parent, err := ResolveHeldDir(parentPath)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	if err := syscall.Mkdirat(parent.Fd(), name, uint32(perm.Perm())); err != nil && !errors.Is(err, syscall.EEXIST) {
+		return nil, &os.PathError{Op: "mkdir", Path: full, Err: err}
+	}
+	cur, err := syscall.Openat(parent.Fd(), ".", heldDirFlags, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: parentPath, Err: err}
+	}
+	held, err := resolveHeldFrom(cur, parent.Real, []string{name})
+	if errors.Is(err, ErrNotADirectory) {
+		return nil, &os.PathError{Op: "mkdir", Path: full, Err: syscall.ENOTDIR}
+	}
+	return held, err
+}
+
+// resolveHeldFrom walks pending from the held directory cur, which it owns: closed on every
+// failure, wrapped in the result on success. trail is the logical path of cur, for causes.
+func resolveHeldFrom(cur int, trail string, pending []string) (*HeldDir, error) {
 	// fail closes cur and returns the cause the lookup by path gave before the held
 	// resolution: the operation and the path walked so far, never a descriptor path.
 	fail := func(op, name string, err error) (*HeldDir, error) {
@@ -123,7 +155,6 @@ func ResolveHeldDir(dir string) (*HeldDir, error) {
 		}
 		return nil, &os.PathError{Op: op, Path: filepath.Join(trail, name), Err: err}
 	}
-	pending := splitPathComponents(dir)
 	links := 0
 	var sharedDevs []uint64
 	for len(pending) > 0 {

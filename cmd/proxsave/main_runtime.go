@@ -409,11 +409,12 @@ var runLogDirChecked = func() {}
 
 // ensureRunLogDir creates the folder of the run log. A daemon command's folder is
 // LOG_PATH/daemon by default, and LOG_PATH may be on a share another host writes: there
-// "daemon" is created and checked through an *os.Root on LOG_PATH, so a symlink planted in
-// its place that leads out of LOG_PATH is refused instead of followed, and the directory
-// that was checked is returned held open so the log is created in that very directory
-// (the caller closes it). LOG_PATH itself and any other folder are the operator's
-// configuration and resolve as they always did: no held directory is returned for them.
+// "daemon" is resolved from held descriptors (safefs.ResolveHeldChild) with the rule of the
+// permission pass. A link the operator made on a local filesystem is followed; a link on a
+// network or FUSE filesystem that leads to another device is refused. Only "daemon" is
+// judged, links in LOG_PATH itself are the operator's configuration. The directory that was
+// checked is returned held open, so the log is created in that very directory (the caller
+// closes it). Any other folder resolves as it always did: no held directory is returned.
 // logDir is compared as cleaned, because DAEMON_LOG_PATH is stored as typed. Every step is
 // bounded by FS_IO_TIMEOUT.
 func ensureRunLogDir(rt *appRuntime, logDir string) (*os.File, error) {
@@ -424,12 +425,19 @@ func ensureRunLogDir(rt *appRuntime, logDir string) (*os.File, error) {
 	if err := safefs.MkdirAll(rt.ctx, rt.cfg.LogPath, defaultDirPerm, timeout); err != nil {
 		return nil, err
 	}
-	dir, err := safefs.OpenDirUnderRoot(rt.ctx, rt.cfg.LogPath, "daemon", defaultDirPerm, timeout)
+	held, err := safefs.Run(rt.ctx, "opendir", logDir, timeout, func() (*safefs.HeldDir, error) {
+		return safefs.ResolveHeldChild(rt.cfg.LogPath, "daemon", defaultDirPerm)
+	})
 	if err != nil {
 		return nil, err
 	}
+	if held.LeavesShare {
+		logging.Debug("Run log folder: %s goes through a symlink on a shared filesystem and resolves to %s, on another device than the directory that holds the link", logDir, held.Real)
+		held.Close()
+		return nil, fmt.Errorf("symlink to %s, outside the share", held.Real)
+	}
 	runLogDirChecked()
-	return dir, nil
+	return held.File, nil
 }
 
 func initializeRunLogFile(rt *appRuntime) {

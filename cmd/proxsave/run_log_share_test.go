@@ -12,50 +12,114 @@ import (
 	"github.com/tis24dev/proxsave/internal/cli"
 	"github.com/tis24dev/proxsave/internal/config"
 	"github.com/tis24dev/proxsave/internal/logging"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"github.com/tis24dev/proxsave/internal/types"
 )
 
-// A daemon command writes its log into LOG_PATH/daemon. LOG_PATH may be on a share
-// another host writes: if "daemon" there is a symlink to a directory outside LOG_PATH,
-// no log is created through it and the run goes on without a log file.
-func TestInitializeRunLogFileRefusesADaemonDirThatLeavesLogPath(t *testing.T) {
-	var warnings bytes.Buffer
+// stubShare makes every directory under logPath a "network share" on device 1 and every
+// other directory a local one on device 2 (no unprivileged test can mount a share).
+func stubShare(t *testing.T, logPath string) {
+	t.Helper()
+	under := func(fd int) bool {
+		p, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+		return err == nil && (p == logPath || strings.HasPrefix(p, logPath+"/"))
+	}
+	t.Cleanup(safefs.SetHeldProbesForTest(
+		func(fd int) (bool, error) { return under(fd), nil },
+		func(fd int) (uint64, error) {
+			if under(fd) {
+				return 1, nil
+			}
+			return 2, nil
+		}))
+}
+
+// runDaemonLog runs the run-log setup of a daemon command and returns the warnings and the
+// log path the logger ended up with.
+func runDaemonLog(t *testing.T, logPath, daemonLogPath string) (warnings, logFile string) {
+	t.Helper()
+	var buf bytes.Buffer
 	prevDefault := logging.GetDefaultLogger()
 	defaultLogger := logging.New(types.LogLevelInfo, false)
-	defaultLogger.SetOutput(&warnings)
+	defaultLogger.SetOutput(&buf)
 	logging.SetDefaultLogger(defaultLogger)
 	t.Cleanup(func() { logging.SetDefaultLogger(prevDefault) })
 	t.Setenv("LOG_FILE", "")
-
-	logPath := t.TempDir()
-	outside := t.TempDir()
-	if err := os.Symlink(outside, filepath.Join(logPath, "daemon")); err != nil {
-		t.Fatal(err)
-	}
-
 	logger := logging.New(types.LogLevelNone, false)
 	t.Cleanup(func() { _ = logger.CloseLogFile() })
 	rt := &appRuntime{
 		ctx:    context.Background(),
 		args:   &cli.Args{DaemonStatus: true},
 		deps:   defaultAppDeps(),
-		cfg:    &config.Config{LogPath: logPath, DaemonLogPath: filepath.Join(logPath, "daemon")},
+		cfg:    &config.Config{LogPath: logPath, DaemonLogPath: daemonLogPath},
 		logger: logger,
 	}
 	initializeRunLogFile(rt)
+	return buf.String(), logger.GetLogFilePath()
+}
 
-	entries, err := os.ReadDir(outside)
-	if err != nil {
+// LOG_PATH/daemon is a symlink on a share that leads out of the share: no log is created
+// through it and the run goes on without a log file.
+func TestInitializeRunLogFileRefusesADaemonDirThatLeavesTheShare(t *testing.T) {
+	logPath := t.TempDir()
+	outside := t.TempDir()
+	stubShare(t, logPath)
+	if err := os.Symlink(outside, filepath.Join(logPath, "daemon")); err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("a log was created outside LOG_PATH through the planted link: %v", entries)
+	warnings, logFile := runDaemonLog(t, logPath, filepath.Join(logPath, "daemon"))
+
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("a log was created outside the share through the planted link: %v", entries)
 	}
-	if logger.GetLogFilePath() != "" {
+	if logFile != "" {
 		t.Fatal("the run opened a log file through the planted link")
 	}
-	if !strings.Contains(warnings.String(), "Failed to create log directory "+filepath.Join(logPath, "daemon")) {
-		t.Fatalf("expected the existing create-directory warning, got %q", warnings.String())
+	want := "Failed to create log directory " + filepath.Join(logPath, "daemon") + ": symlink to " + outside + ", outside the share"
+	if !strings.Contains(warnings, want) {
+		t.Fatalf("want the warning %q, got %q", want, warnings)
+	}
+}
+
+// What stays accepted: the operator's own links on a local filesystem (inside or outside
+// LOG_PATH, relative or absolute) and a share link that stays on the share.
+func TestInitializeRunLogFileFollowsLinksThatDoNotLeaveTheShare(t *testing.T) {
+	cases := map[string]func(logPath, outside string) (target, want string){
+		"local link outside LOG_PATH": func(logPath, outside string) (string, string) { return outside, outside },
+		"local relative link inside LOG_PATH": func(logPath, outside string) (string, string) {
+			return "real", filepath.Join(logPath, "real")
+		},
+		"local absolute link inside LOG_PATH": func(logPath, outside string) (string, string) {
+			return filepath.Join(logPath, "real"), filepath.Join(logPath, "real")
+		},
+	}
+	for name, mk := range cases {
+		for _, stub := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s stub=%v", name, stub), func(t *testing.T) {
+				logPath := t.TempDir()
+				outside := t.TempDir()
+				if err := os.Mkdir(filepath.Join(logPath, "real"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				target, wantDir := mk(logPath, outside)
+				if stub && target != outside {
+					// a link on the share that stays on the share
+					stubShare(t, logPath)
+				} else if stub {
+					t.Skip("only meaningful for targets on the share")
+				}
+				if err := os.Symlink(target, filepath.Join(logPath, "daemon")); err != nil {
+					t.Fatal(err)
+				}
+				warnings, logFile := runDaemonLog(t, logPath, filepath.Join(logPath, "daemon"))
+				if logFile == "" || filepath.Dir(logFile) != filepath.Join(logPath, "daemon") {
+					t.Fatalf("log file %q, want one in LOG_PATH/daemon; warnings %q", logFile, warnings)
+				}
+				if entries, _ := os.ReadDir(wantDir); len(entries) != 1 {
+					t.Fatalf("%s holds %v, want the log", wantDir, entries)
+				}
+			})
+		}
 	}
 }
 
@@ -140,6 +204,7 @@ func TestInitializeRunLogFileConfinesOtherSpellingsOfTheDaemonDir(t *testing.T) 
 
 			logPath := t.TempDir()
 			outside := t.TempDir()
+			stubShare(t, logPath)
 			if err := os.Symlink(outside, filepath.Join(logPath, "daemon")); err != nil {
 				t.Fatal(err)
 			}
