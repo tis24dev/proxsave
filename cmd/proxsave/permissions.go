@@ -178,8 +178,17 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 		display = dir
 	} else {
 		root, err = safefs.Run(ctx, "openroot", dir, timeout, func() (*os.Root, error) { return os.OpenRoot(heldPath) })
+		if errors.Is(err, fs.ErrPermission) {
+			// A directory that cannot be read cannot be walked: as before, the directory
+			// itself gets its owner and mode and its content counts as one entry not changed.
+			logger.Debug("Permissions: cannot open %s to walk it: %s", display, strings.ReplaceAll(err.Error(), heldPath, display))
+			applyHeldDirOnly(ctx, held, display, uid, gid, timeout, logger)
+			logger.Warning("Failed to apply permissions on %s: %d entries could not be changed", dir, 1)
+			outcome.skipped = append(outcome.skipped, dir+" could not be changed")
+			return
+		}
 		if err != nil {
-			logger.Warning("Failed to apply permissions on %s: %v", dir, err)
+			logger.Warning("Failed to apply permissions on %s: %s", dir, strings.ReplaceAll(err.Error(), heldPath, dir))
 			outcome.skipped = append(outcome.skipped, dir+" could not be changed")
 			return
 		}
@@ -194,6 +203,21 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 	case failed > 0:
 		logger.Warning("Failed to apply permissions on %s: %d entries could not be changed", dir, failed)
 		outcome.skipped = append(outcome.skipped, dir+" could not be changed")
+	}
+}
+
+// applyHeldDirOnly gives the held directory the owner and the 0750 mode the walk gives a
+// directory, for a directory the walk could not open. A failure is DEBUG, as in the walk.
+func applyHeldDirOnly(ctx context.Context, held *heldDir, display string, uid, gid int, timeout time.Duration, logger *logging.Logger) {
+	if _, err := safefs.Run(ctx, "lchown", display, timeout, func() (struct{}, error) {
+		return struct{}{}, safefs.ChownHeld(held.file, display, uid, gid)
+	}); err != nil {
+		logger.Debug("chown failed on %s: %v", display, err)
+	}
+	if _, err := safefs.Run(ctx, "chmod", display, timeout, func() (struct{}, error) {
+		return struct{}{}, safefs.ChmodHeld(held.file, display, 0o750)
+	}); err != nil {
+		logger.Debug("chmod failed on %s: %v", display, err)
 	}
 }
 

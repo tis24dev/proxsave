@@ -187,3 +187,16 @@ func TestOpenDirUnderRoot(t *testing.T) {
 		t.Fatal("a symlink leaving the root was accepted")
 	}
 }
+
+// A file where the folder belongs gives the cause MkdirAll gave: "mkdir <path>: not a directory".
+func TestOpenDirUnderRootFileInPlaceOfTheFolder(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "daemon"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := OpenDirUnderRoot(context.Background(), root, "daemon", 0o755, time.Second)
+	want := "mkdir " + filepath.Join(root, "daemon") + ": not a directory"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}

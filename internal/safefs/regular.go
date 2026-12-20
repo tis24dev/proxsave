@@ -125,11 +125,22 @@ func OpenDirUnderRoot(ctx context.Context, root, name string, perm os.FileMode, 
 			return nil, err
 		}
 		defer func() { _ = r.Close() }()
+		full := filepath.Join(root, name)
 		if err := r.Mkdir(name, perm); err != nil && !errors.Is(err, os.ErrExist) {
-			return nil, err
+			cause := err
+			var pe *os.PathError
+			if errors.As(err, &pe) {
+				cause = pe.Err
+			}
+			return nil, &os.PathError{Op: "mkdir", Path: full, Err: cause}
 		}
 		sub, err := r.OpenRoot(name) // refuses a symlink that leaves root
 		if err != nil {
+			// os.Root words the cause itself, without the errno: match its text.
+			if pe := (*os.PathError)(nil); errors.As(err, &pe) && pe.Err.Error() == syscall.ENOTDIR.Error() {
+				// A file where the folder belongs: the cause MkdirAll gave.
+				return nil, &os.PathError{Op: "mkdir", Path: full, Err: syscall.ENOTDIR}
+			}
 			return nil, err
 		}
 		defer func() { _ = sub.Close() }()

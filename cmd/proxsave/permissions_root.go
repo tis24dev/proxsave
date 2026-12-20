@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -43,6 +44,9 @@ var resolveHeld = resolveHeldDir
 
 // heldOpenat is a seam for the tests that record how each component is opened.
 var heldOpenat = syscall.Openat
+
+// errTooManyLinks is the cause the lookup by path gave for a link loop, text included.
+var errTooManyLinks = errors.New("EvalSymlinks: too many links")
 
 // errNotADirectory is a configured path that resolves to something that is not a directory.
 var errNotADirectory = errors.New("not a directory")
@@ -88,17 +92,25 @@ const (
 // link. ".." is opened physically from the held directory, never cleaned away from the
 // text of a target.
 func resolveHeldDir(dir string) (*heldDir, error) {
-	start := "/"
+	start, trail := "/", "/"
 	if !strings.HasPrefix(dir, "/") {
-		start = "."
+		start, trail = ".", ""
 	}
 	cur, err := syscall.Open(start, heldDirFlags, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: dir, Err: err}
 	}
-	fail := func(name string, err error) (*heldDir, error) {
+	// fail closes cur and returns the cause the lookup by path gave before the held
+	// resolution: the operation and the path walked so far, never a descriptor path.
+	fail := func(op, name string, err error) (*heldDir, error) {
 		_ = syscall.Close(cur)
-		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
+		switch {
+		case errors.Is(err, syscall.ENOTDIR):
+			return nil, syscall.ENOTDIR
+		case errors.Is(err, syscall.ELOOP):
+			return nil, errTooManyLinks
+		}
+		return nil, &os.PathError{Op: op, Path: filepath.Join(trail, name), Err: err}
 	}
 	pending := splitPathComponents(dir)
 	links := 0
@@ -108,50 +120,52 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 		pending = pending[1:]
 		next, err := openHeldComponent(cur, name)
 		if err != nil {
-			return fail(name, err)
+			return fail("lstat", name, err)
 		}
 		var st syscall.Stat_t
 		if err := syscall.Fstat(next, &st); err != nil {
 			_ = syscall.Close(next)
-			return fail(name, err)
+			return fail("lstat", name, err)
 		}
 		switch st.Mode & syscall.S_IFMT {
 		case syscall.S_IFDIR:
 			_ = syscall.Close(cur)
 			cur = next
+			trail = filepath.Join(trail, name)
 		case syscall.S_IFLNK:
 			_ = syscall.Close(next)
 			target, err := os.Readlink(procFdPath(cur) + "/" + name)
 			if err != nil {
-				return fail(name, err)
+				return fail("readlink", name, err)
 			}
 			shared, err := dirIsShared(cur)
 			if err != nil {
-				return fail(name, err)
+				return fail("fstatfs", name, err)
 			}
 			if shared {
 				dev, err := dirDevice(cur)
 				if err != nil {
-					return fail(name, err)
+					return fail("fstat", name, err)
 				}
 				sharedDevs = append(sharedDevs, dev)
 			}
 			if links++; links > maxPathLinks {
-				return fail(name, syscall.ELOOP)
+				return fail("lstat", name, syscall.ELOOP)
 			}
 			if strings.HasPrefix(target, "/") {
 				root, err := syscall.Open("/", heldDirFlags, 0)
 				if err != nil {
-					return fail(name, err)
+					return fail("open", "/", err)
 				}
 				_ = syscall.Close(cur)
 				cur = root
+				trail = "/"
 			}
 			pending = append(splitPathComponents(target), pending...)
 		default:
 			_ = syscall.Close(next)
 			if len(pending) > 0 {
-				return fail(name, syscall.ENOTDIR)
+				return fail("lstat", name, syscall.ENOTDIR)
 			}
 			_ = syscall.Close(cur)
 			return nil, errNotADirectory
@@ -159,7 +173,7 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 	}
 	real, err := os.Readlink(procFdPath(cur))
 	if err != nil {
-		return fail(dir, err)
+		return fail("readlink", "", err)
 	}
 	// Every check that can fail runs before the descriptor is wrapped, so it has one owner
 	// at each point: the raw number until here, the *os.File after.
@@ -167,7 +181,7 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 	if len(sharedDevs) > 0 {
 		dev, err := dirDevice(cur)
 		if err != nil {
-			return fail(dir, err)
+			return fail("fstat", "", err)
 		}
 		for _, d := range sharedDevs {
 			if d != dev {
