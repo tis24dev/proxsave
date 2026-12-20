@@ -90,11 +90,12 @@ func afterAuthScheme(v string) string {
 }
 
 // looksLikeCredential reports whether a path segment, query value, user name or header
-// value is shaped like a token: at least 16 characters holding both letters and digits.
+// value is shaped like a token: at least 15 characters (a Gotify app token), with both
+// letters and digits.
 // Ordinary words ("backup", "storage", "ProxSave") are not, so they stay readable in the
 // log lines that happen to contain them.
 func looksLikeCredential(s string) bool {
-	if utf8.RuneCountInString(s) < 16 {
+	if utf8.RuneCountInString(s) < 15 {
 		return false
 	}
 	var letter, digit bool

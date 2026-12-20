@@ -31,6 +31,8 @@ func oneLineRecord(s string) string {
 	if clean {
 		return s
 	}
+	// A lone byte above 0x7f would be read as a C1 control that swallows what follows.
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	// SanitizeText keeps LF and tab; CR is a control and would vanish, so turn the
 	// breaks into LF first.
 	s = strings.ReplaceAll(s, "\r\n", "\n")

@@ -135,7 +135,7 @@ func TestLooksLikeCredential(t *testing.T) {
 	for v, want := range map[string]bool{
 		"": false, "backup": false, "storage": false, "ProxSave": false, "production": false,
 		"abcdefghijklmnopq": false, "12345678901234567": false, "abc123": false,
-		"abcdefgh12345678": true, "SlackTokenAbc123Def456": true,
+		"Ab1Cd2Ef3Gh4Ij5": true, "Ab1Cd2Ef3Gh4Ij": false, "abcdefgh12345678": true, "SlackTokenAbc123Def456": true,
 	} {
 		if got := looksLikeCredential(v); got != want {
 			t.Errorf("looksLikeCredential(%q) = %v, want %v", v, got, want)

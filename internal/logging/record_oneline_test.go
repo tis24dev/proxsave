@@ -246,3 +246,14 @@ func TestBootstrapConsoleLinesAreOneLine(t *testing.T) {
 		t.Fatalf("console = %q", got)
 	}
 }
+
+// A byte that is not UTF-8 (a Windows-1252 file name) must not be read as a C1 control and
+// take the reason after it away.
+func TestOneLineRecord_InvalidUTF8KeepsTheRest(t *testing.T) {
+	for _, b := range []byte{0x80, 0x90, 0x98, 0x9b, 0x9d, 0x9e, 0x9f, 0xff} {
+		got := oneLineRecord("cannot read x" + string([]byte{b}) + ".txt: permission denied")
+		if got != "cannot read x\uFFFD.txt: permission denied" {
+			t.Errorf("byte %#x: %q", b, got)
+		}
+	}
+}
