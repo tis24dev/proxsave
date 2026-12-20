@@ -66,11 +66,18 @@ func replaced(err error) bool { return errors.Is(err, safefs.ErrNotRegular) }
 // name) for a consumer that takes a path, and returns that path with the function that
 // removes the directory. The open must have succeeded.
 func (s *dispatchSource) privateCopy() (string, func(), error) {
-	dir, err := s.fs.MkdirTemp("", "proxsave-log-*")
+	dir, err := safefs.Run(context.Background(), "logmkdir", s.path, s.timeout, func() (string, error) {
+		return s.fs.MkdirTemp("", "proxsave-log-*")
+	})
 	if err != nil {
 		return "", func() {}, err
 	}
-	cleanup := func() { _ = s.fs.RemoveAll(dir) }
+	// Best effort, bounded like every other call: a removal that never returns is abandoned.
+	cleanup := func() {
+		_, _ = safefs.Run(context.Background(), "logcleanup", dir, s.timeout, func() (struct{}, error) {
+			return struct{}{}, s.fs.RemoveAll(dir)
+		})
+	}
 	// path is read by the worker, which can outlive a timeout: it is never reassigned.
 	path := filepath.Join(dir, filepath.Base(s.path))
 	body := s.reader()
