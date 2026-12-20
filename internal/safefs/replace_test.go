@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -66,16 +67,76 @@ func TestWriteReplacingRemovesTempOnRenameFailure(t *testing.T) {
 }
 
 func TestReplaceTempNameIsNotABackupOrLogName(t *testing.T) {
-	f, err := os.CreateTemp(t.TempDir(), replaceTempPattern)
+	var seen string
+	fsys := recordingReplacer{onOpen: func(path string) { seen = filepath.Base(path) }}
+	if err := WriteFileReplacing(fsys, filepath.Join(t.TempDir(), "out"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(seen, ".tmp-") || strings.Contains(seen, "backup-") {
+		t.Fatalf("temp name %q must start with .tmp- and carry no backup- part", seen)
+	}
+}
+
+// A share that refuses chmod must change nothing: the mode is perm masked by the umask,
+// exactly what a plain create gives, and no chmod is ever sent.
+func TestWriteReplacingModeIsPermMaskedByUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "out.log")
+	if err := WriteFileReplacing(nil, dest, []byte("x"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(dest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = f.Close() }()
-	base := filepath.Base(f.Name())
-	if !strings.HasPrefix(base, ".tmp-") || strings.Contains(base, "backup-") {
-		t.Fatalf("temp name %q must start with .tmp- and carry no backup- part", base)
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v, want 0600 (0640 masked by umask 077, no chmod)", fi.Mode().Perm())
 	}
 }
+
+func TestWriteReplacingRetriesOnExistingTempName(t *testing.T) {
+	dir := t.TempDir()
+	opens, collide := 0, 3
+	fsys := recordingReplacer{onOpen: func(string) { opens++ }, collide: &collide}
+	if err := WriteFileReplacing(fsys, filepath.Join(dir, "out"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFileReplacing: %v", err)
+	}
+	if opens != 4 {
+		t.Fatalf("opens = %d, want 3 EEXIST retries and one success", opens)
+	}
+	assertNoTemp(t, dir)
+}
+
+func TestWriteReplacingGivesUpOnPersistentCollision(t *testing.T) {
+	collide := 1 << 30
+	fsys := recordingReplacer{collide: &collide}
+	err := WriteFileReplacing(fsys, filepath.Join(t.TempDir(), "out"), []byte("x"), 0o600)
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("err = %v, want an exist error", err)
+	}
+}
+
+// recordingReplacer is the os behaviour with a hook on each temp open and an optional
+// number of leading EEXIST answers.
+type recordingReplacer struct {
+	onOpen  func(path string)
+	collide *int
+}
+
+func (r recordingReplacer) OpenFile(path string, flag int, perm os.FileMode) (*os.File, error) {
+	if r.onOpen != nil {
+		r.onOpen(path)
+	}
+	if r.collide != nil && *r.collide > 0 {
+		*r.collide--
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EEXIST}
+	}
+	return os.OpenFile(path, flag, perm)
+}
+func (recordingReplacer) Rename(o, n string) error { return os.Rename(o, n) }
+func (recordingReplacer) Remove(p string) error    { return os.Remove(p) }
 
 func assertNoTemp(t *testing.T, dir string) {
 	t.Helper()

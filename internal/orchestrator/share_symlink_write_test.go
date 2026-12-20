@@ -115,7 +115,7 @@ func TestWriteLegacyMetadataAliasDoesNotFollowPlantedSymlink(t *testing.T) {
 	requireNoTempLeft(t, share)
 }
 
-// createTempFailFS fails the exclusive temp every share-resident write now goes through
+// createTempFailFS fails the exclusive temp open every share-resident write now goes through
 // (the seam writeFileFailFS fails for the old direct write).
 type createTempFailFS struct {
 	FS
@@ -123,11 +123,11 @@ type createTempFailFS struct {
 	err error
 }
 
-func (f createTempFailFS) CreateTemp(dir, pattern string) (*os.File, error) {
-	if filepath.Clean(dir) == filepath.Clean(f.dir) {
+func (f createTempFailFS) OpenFile(path string, flag int, perm os.FileMode) (*os.File, error) {
+	if flag&os.O_EXCL != 0 && filepath.Clean(filepath.Dir(path)) == filepath.Clean(f.dir) {
 		return nil, f.err
 	}
-	return f.FS.CreateTemp(dir, pattern)
+	return f.FS.OpenFile(path, flag, perm)
 }
 
 // createBundle reads the members of a backup set from BACKUP_PATH, which may be on a share
