@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/tis24dev/proxsave/internal/backup"
 	"github.com/tis24dev/proxsave/internal/config"
@@ -130,29 +129,33 @@ func setBackupSetPermissions(ctx context.Context, cfg *config.Config, logger *lo
 	uid, gid, mode := backupFileOwnership(cfg, logger)
 	logger.Debug("Backup files: owner %d:%d, mode %o for the files of %s", uid, gid, mode, filepath.Base(backupFile))
 	timeout := fsIoTimeout(cfg)
-	// The destination may be on a share another host writes: every name is opened without
-	// following a symlink, under the folder held open here, and the owner and mode are
-	// set on that descriptor (see SetPermissionsAt).
+	// The destination may be on a share another host writes: the folder is held with O_PATH
+	// and every name is held under it without following a symlink (see SetPermissionsAt).
 	dirPath := filepath.Dir(normalizeBundleBasePath(backupFile))
 	dir, err := safefs.Run(ctx, "setperm-opendir", dirPath, timeout, func() (*os.File, error) {
-		return os.OpenFile(dirPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		return safefs.OpenHeldDir(dirPath)
 	})
 	if err != nil {
 		logger.Debug("Backup files: cannot open %s to set permissions: %v", dirPath, err)
 		return
 	}
-	defer func() {
-		if !safefs.IsAbandoned(err) {
-			_ = dir.Close()
-		}
-	}()
+	abandoned := false
 	for _, path := range buildBackupCandidatePaths(backupFile, true) {
-		switch err := d.SetPermissionsAt(ctx, dir, filepath.Base(path), path, uid, gid, mode, fsInfo); {
+		err := d.SetPermissionsAt(ctx, dir, filepath.Base(path), path, uid, gid, mode, fsInfo)
+		if safefs.IsAbandoned(err) {
+			abandoned = true
+		}
+		switch {
 		case err == nil:
 		case errors.Is(err, errNameMissing):
 		default:
 			warn(path, err)
 		}
+	}
+	// A timed out worker may still openat on the folder: keep it open then; the finalizer
+	// closes it once that worker is done.
+	if !abandoned {
+		_ = dir.Close()
 	}
 }
 

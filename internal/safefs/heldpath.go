@@ -1,0 +1,67 @@
+package safefs
+
+import (
+	"os"
+	"strconv"
+	"syscall"
+)
+
+// oPath is O_PATH on Linux; the syscall package does not export it. A descriptor opened
+// with it names an inode without reading it, so it needs no read permission and a
+// symlink opened with O_NOFOLLOW is held as the link itself.
+const oPath = 0x200000
+
+// ProcFdPath is the path of an open descriptor in /proc: it names the inode the descriptor
+// holds, not a name that can be swapped. It is for syscalls only, never for a message.
+func ProcFdPath(fd uintptr) string { return "/proc/self/fd/" + strconv.FormatUint(uint64(fd), 10) }
+
+// OpenHeldDir holds the directory path (a configured folder, resolved normally) with
+// O_PATH. The descriptor is an *os.File, so one nobody closed is reclaimed by its finalizer.
+func OpenHeldDir(path string) (*os.File, error) {
+	fd, err := syscall.Open(path, oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+// OpenHeldRegular holds name, a single component of the held directory dir, with
+// O_PATH|O_NOFOLLOW and refuses anything that is not a regular file: a symlink, a FIFO, a
+// device and a directory come back as a *os.PathError wrapping ErrNotRegular. The type is
+// read with fstat on the descriptor, which keeps naming that inode whatever happens to the
+// name afterwards. path only names the file in errors.
+func OpenHeldRegular(dir *os.File, name, path string) (*os.File, error) {
+	fd, err := syscall.Openat(int(dir.Fd()), name, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+	}
+	return f, nil
+}
+
+// ChownHeld changes the owner of the inode f holds, through /proc/self/fd (fchown refuses an
+// O_PATH descriptor). path only names the file in the error.
+func ChownHeld(f *os.File, path string, uid, gid int) error {
+	if err := syscall.Chown(ProcFdPath(f.Fd()), uid, gid); err != nil {
+		return &os.PathError{Op: "chown", Path: path, Err: err}
+	}
+	return nil
+}
+
+// ChmodHeld changes the mode of the inode f holds, through /proc/self/fd. path only names
+// the file in the error.
+func ChmodHeld(f *os.File, path string, mode os.FileMode) error {
+	if err := syscall.Chmod(ProcFdPath(f.Fd()), chmodSyscallMode(mode)); err != nil {
+		return &os.PathError{Op: "chmod", Path: path, Err: err}
+	}
+	return nil
+}
