@@ -776,7 +776,7 @@ func (l *Logger) AppendRaw(message string) {
 	}
 	message = oneLineRecord(message)
 	if len(l.secrets) > 0 {
-		// A mask can bring a line break back (see logWithLabel): one line after the last pass.
+		// A mask can bring a line break back (see emit): one line after the last pass.
 		message = oneLineRecord(applySecretForms(message, l.secrets))
 	}
 	timestamp := time.Now().Format(l.timeFormat)
