@@ -1,9 +1,14 @@
 package safefs
 
 import (
+	"bufio"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -260,5 +265,75 @@ func TestResolveHeldChildUnusableLinkKeepsTheMkdirCause(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, want)
 			}
 		})
+	}
+}
+
+// A child process holds a write lease on a file and gives it up when it is asked to
+// (SIGIO, sent by the kernel when another process opens the file).
+func TestOpenRegularLeaseHelper(t *testing.T) {
+	path := os.Getenv("SAFEFS_LEASE_FILE")
+	if path == "" {
+		t.Skip("helper process")
+	}
+	const fSetLease, fWrLck, fUnlck = 1024, 1, 2
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGIO)
+	if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), fSetLease, fWrLck); e != 0 {
+		fmt.Println("nolease", e)
+		return
+	}
+	fmt.Println("ready")
+	select {
+	case <-sig:
+		time.Sleep(300 * time.Millisecond)
+		_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), fSetLease, fUnlck)
+	case <-time.After(20 * time.Second):
+	}
+}
+
+// A regular file under a conflicting lease is waited for, not failed at once.
+func TestOpenRegularWaitsForALease(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "leased")
+	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestOpenRegularLeaseHelper$")
+	cmd.Env = append(os.Environ(), "SAFEFS_LEASE_FILE="+path)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	line, _ := bufio.NewReader(out).ReadString('\n')
+	if !strings.HasPrefix(line, "ready") {
+		t.Skipf("a lease cannot be taken here: %q", line)
+	}
+	done := make(chan error, 1)
+	var f *os.File
+	go func() {
+		var err error
+		f, err = OpenRegular(path, os.O_RDONLY, 0)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("OpenRegular under a lease: %v", err)
+		}
+		defer func() { _ = f.Close() }()
+		b := make([]byte, 4)
+		if n, _ := f.Read(b); string(b[:n]) != "data" {
+			t.Fatalf("read %q", b[:n])
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the open never returned")
 	}
 }

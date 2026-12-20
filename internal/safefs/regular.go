@@ -30,6 +30,9 @@ func OpenRegular(path string, flag int, perm os.FileMode) (*os.File, error) {
 // OpenRegularVia is OpenRegular through open, the seam a caller already has for os.OpenFile.
 func OpenRegularVia(open Opener, path string, flag int, perm os.FileMode) (*os.File, error) {
 	f, err := open(path, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
+	if errors.Is(err, syscall.EAGAIN) {
+		f, err = openWaitingForLease(open, path, flag, perm)
+	}
 	if err != nil {
 		return nil, refusalCause(err, path, path)
 	}
@@ -53,6 +56,35 @@ func OpenRegularVia(open Opener, path string, flag int, perm os.FileMode) (*os.F
 	}
 	if err != nil {
 		_ = f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return f, nil
+}
+
+// openWaitingForLease is for a regular file that a non-blocking open refuses because
+// another process holds a conflicting lease (EAGAIN): the open has to wait for the lease
+// to break. The entry is held with O_PATH|O_NOFOLLOW and checked to be a regular file,
+// then that same inode is opened through /proc/self/fd without O_NONBLOCK. Anything else
+// (a FIFO) never gets a blocking open.
+func openWaitingForLease(open Opener, path string, flag int, perm os.FileMode) (*os.File, error) {
+	held, err := open(path, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = held.Close() }()
+	fi, err := held.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+	}
+	f, err := open(ProcFdPath(held.Fd()), flag&^syscall.O_NOFOLLOW, perm)
+	runtime.KeepAlive(held) // held.Fd() is a bare number: held must stay open until the open is done
+	if err != nil {
+		if pe, ok := errors.AsType[*os.PathError](err); ok {
+			err = pe.Err
+		}
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return f, nil
