@@ -886,6 +886,12 @@ func manifestEntryFromResult(err error, size int64) ManifestEntry {
 }
 
 func (c *Collector) safeCopyFile(ctx context.Context, src, dest, description string) error {
+	return c.safeCopyFileUpTo(ctx, src, dest, description, -1)
+}
+
+// safeCopyFileUpTo is safeCopyFile reading at most admitted bytes of a regular file (the
+// size the caller admitted it at); a negative admitted is no limit.
+func (c *Collector) safeCopyFileUpTo(ctx context.Context, src, dest, description string, admitted int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -931,7 +937,7 @@ func (c *Collector) safeCopyFile(ctx context.Context, src, dest, description str
 		return nil
 	}
 
-	err = c.copyRegularFile(ctx, src, dest, description, info)
+	err = c.copyRegularFile(ctx, src, dest, description, info, admitted)
 	c.recordSystemManifestEntry(dest, manifestEntryFromResult(err, info.Size()))
 	return err
 }
@@ -1048,7 +1054,7 @@ func (c *Collector) removeExistingSymlinkDestination(dest string) error {
 	return nil
 }
 
-func (c *Collector) copyRegularFile(ctx context.Context, src, dest, description string, info os.FileInfo) (err error) {
+func (c *Collector) copyRegularFile(ctx context.Context, src, dest, description string, info os.FileInfo, admitted int64) (err error) {
 	if err := c.prepareCopyDestination(src, dest); err != nil {
 		c.incFilesFailed()
 		return err
@@ -1065,7 +1071,11 @@ func (c *Collector) copyRegularFile(ctx context.Context, src, dest, description 
 	}
 	defer closeIntoErr(&err, srcFile, "close source file")
 
-	written, err := c.copyRegularFileContents(srcFile, src, dest, info)
+	var reader io.Reader = srcFile
+	if admitted >= 0 {
+		reader = &admittedReader{r: srcFile, left: admitted, src: src}
+	}
+	written, err := c.copyRegularFileContents(reader, src, dest, info)
 	if err != nil {
 		c.incFilesFailed()
 		c.NoteStagingWriteError(err)
@@ -1117,6 +1127,34 @@ func (c *Collector) copyRegularFileContents(srcFile io.Reader, src, dest string,
 		return 0, &stagingWriteError{fmt.Errorf("failed to close %s: %w", dest, closeErr)}
 	}
 	return written, nil
+}
+
+// errGrewPastAdmitted is the cause of a copy stopped because the source held more than the
+// size it was admitted at.
+var errGrewPastAdmitted = errors.New("grew past the size it was admitted at")
+
+// admittedReader reads at most left bytes and fails, instead of ending quietly, when the
+// source holds more.
+type admittedReader struct {
+	r    io.Reader
+	left int64
+	src  string
+}
+
+func (a *admittedReader) Read(p []byte) (int, error) {
+	if a.left <= 0 {
+		var one [1]byte
+		if n, _ := a.r.Read(one[:]); n > 0 {
+			return 0, fmt.Errorf("%s %w", a.src, errGrewPastAdmitted)
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > a.left {
+		p = p[:a.left]
+	}
+	n, err := a.r.Read(p)
+	a.left -= int64(n)
+	return n, err
 }
 
 // writeErrRecorder remembers the error of the destination side of an io.Copy, which
