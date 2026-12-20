@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tis24dev/proxsave/internal/config"
+	"github.com/tis24dev/proxsave/internal/safefs"
 )
 
 // A resolution that finishes after its timeout hands a descriptor to nobody: it must be
@@ -19,7 +20,7 @@ func TestApplyBackupPermissionsReclaimsADescriptorResolvedAfterTheTimeout(t *tes
 	finished := make(chan int, 1)
 	prev := resolveHeld
 	t.Cleanup(func() { resolveHeld = prev })
-	resolveHeld = func(dir string) (*heldDir, error) {
+	resolveHeld = func(dir string) (*safefs.HeldDir, error) {
 		<-park
 		h, err := prev(dir)
 		if err != nil {
@@ -27,7 +28,7 @@ func TestApplyBackupPermissionsReclaimsADescriptorResolvedAfterTheTimeout(t *tes
 			finished <- -1
 			return nil, err
 		}
-		finished <- h.fd()
+		finished <- h.Fd()
 		return h, nil
 	}
 	cfg := &config.Config{BackupUser: usr, BackupGroup: grp, BackupPath: base, FsIoTimeoutSeconds: 1}
@@ -47,7 +48,7 @@ func TestApplyBackupPermissionsReclaimsADescriptorResolvedAfterTheTimeout(t *tes
 	if fd < 0 {
 		return
 	}
-	target, err := os.Readlink(procFdPath(fd))
+	target, err := os.Readlink(safefs.ProcFdPath(uintptr(fd)))
 	if err != nil {
 		t.Fatalf("readlink: %v", err)
 	}
@@ -55,7 +56,7 @@ func TestApplyBackupPermissionsReclaimsADescriptorResolvedAfterTheTimeout(t *tes
 	for time.Now().Before(deadline) {
 		runtime.GC()
 		time.Sleep(20 * time.Millisecond)
-		if now, err := os.Readlink(procFdPath(fd)); err != nil || now != target {
+		if now, err := os.Readlink(safefs.ProcFdPath(uintptr(fd))); err != nil || now != target {
 			return
 		}
 	}

@@ -1,4 +1,4 @@
-package main
+package safefs
 
 import (
 	"os"
@@ -36,11 +36,11 @@ func TestResolveHeldDirOpensDirectoriesForReading(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := recordOpenat(t)
-	h, err := resolveHeldDir(dir)
+	h, err := ResolveHeldDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h.close()
+	defer h.Close()
 	if len(*calls) == 0 {
 		t.Fatal("no openat recorded")
 	}
@@ -70,14 +70,14 @@ func TestResolveHeldDirFollowsASymlinkComponent(t *testing.T) {
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}
-	h, err := resolveHeldDir(link)
+	h, err := ResolveHeldDir(link)
 	if err != nil {
-		t.Fatalf("resolveHeldDir: %v", err)
+		t.Fatalf("ResolveHeldDir: %v", err)
 	}
-	defer h.close()
+	defer h.Close()
 	want, _ := filepath.EvalSymlinks(real)
-	if h.real != want {
-		t.Fatalf("real = %q, want %q", h.real, want)
+	if h.Real != want {
+		t.Fatalf("real = %q, want %q", h.Real, want)
 	}
 }
 
@@ -96,16 +96,16 @@ func TestResolveHeldDirFallsBackToOPathWithoutReadPermission(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
-	h, err := resolveHeldDir(filepath.Join(parent, "inner"))
+	h, err := ResolveHeldDir(filepath.Join(parent, "inner"))
 	if err != nil {
-		t.Fatalf("resolveHeldDir: %v", err)
+		t.Fatalf("ResolveHeldDir: %v", err)
 	}
-	h.close()
-	h, err = resolveHeldDir(parent)
+	h.Close()
+	h, err = ResolveHeldDir(parent)
 	if err != nil {
-		t.Fatalf("resolveHeldDir on the unreadable directory: %v", err)
+		t.Fatalf("ResolveHeldDir on the unreadable directory: %v", err)
 	}
-	h.close()
+	h.Close()
 }
 
 func TestResolveHeldDirReportsAFileInTheMiddleAsNotADirectory(t *testing.T) {
@@ -114,11 +114,11 @@ func TestResolveHeldDirReportsAFileInTheMiddleAsNotADirectory(t *testing.T) {
 	if err := os.WriteFile(f, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveHeldDir(filepath.Join(f, "x")); err == nil {
+	if _, err := ResolveHeldDir(filepath.Join(f, "x")); err == nil {
 		t.Fatal("expected an error below a file")
 	}
-	if _, err := resolveHeldDir(f); err != errNotADirectory {
-		t.Fatalf("err = %v, want errNotADirectory", err)
+	if _, err := ResolveHeldDir(f); err != ErrNotADirectory {
+		t.Fatalf("err = %v, want ErrNotADirectory", err)
 	}
 }
 
@@ -147,7 +147,7 @@ func TestResolveHeldDirClosesTheDescriptorOnceWhenTheDeviceCheckFails(t *testing
 		}
 		return 1, nil
 	}
-	if _, err := resolveHeldDir(link); err == nil {
+	if _, err := ResolveHeldDir(link); err == nil {
 		t.Fatal("expected the device check failure")
 	}
 	if lastDevFd == 0 {

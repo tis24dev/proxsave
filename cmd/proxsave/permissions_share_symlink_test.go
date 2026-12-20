@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/tis24dev/proxsave/internal/config"
+	"github.com/tis24dev/proxsave/internal/safefs"
 )
 
 // shareFixture stands a local directory in for a network share. The stubs are what the
@@ -50,15 +51,14 @@ func newShareFixture(t *testing.T) *shareFixture {
 		p, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
 		return err == nil && (p == f.share || strings.HasPrefix(p, f.share+"/"))
 	}
-	prevShared, prevDev := dirIsShared, dirDevice
-	t.Cleanup(func() { dirIsShared, dirDevice = prevShared, prevDev })
-	dirIsShared = func(fd int) (bool, error) { return under(fd), nil }
-	dirDevice = func(fd int) (uint64, error) {
-		if under(fd) {
-			return 1, nil
-		}
-		return 2, nil
-	}
+	t.Cleanup(safefs.SetHeldProbesForTest(
+		func(fd int) (bool, error) { return under(fd), nil },
+		func(fd int) (uint64, error) {
+			if under(fd) {
+				return 1, nil
+			}
+			return 2, nil
+		}))
 	return f
 }
 

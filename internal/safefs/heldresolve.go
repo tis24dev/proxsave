@@ -1,10 +1,9 @@
-package main
+package safefs
 
 import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -39,59 +38,53 @@ var (
 	}
 )
 
-// resolveHeld is resolveHeldDir; a seam so a test can make the resolution finish late.
-var resolveHeld = resolveHeldDir
-
 // heldOpenat is a seam for the tests that record how each component is opened.
 var heldOpenat = syscall.Openat
 
 // errTooManyLinks is the cause the lookup by path gave for a link loop, text included.
 var errTooManyLinks = errors.New("EvalSymlinks: too many links")
 
-// errNotADirectory is a configured path that resolves to something that is not a directory.
-var errNotADirectory = errors.New("not a directory")
+// ErrNotADirectory is a configured path that resolves to something that is not a directory.
+var ErrNotADirectory = errors.New("not a directory")
 
-// heldDir is a configured directory resolved through held descriptors.
-type heldDir struct {
-	// file holds the directory descriptor as an *os.File, so one that nobody closes (the
+// HeldDir is a configured directory resolved through held descriptors.
+type HeldDir struct {
+	// File holds the directory descriptor as an *os.File, so one that nobody closes (the
 	// resolve finished after its timeout and the result was dropped) is closed by its
 	// finalizer instead of leaking.
-	file *os.File
-	// real is the directory's own path as the kernel reports it.
-	real string
-	// leavesShare is true when the path went through a symlink that sits in a directory
+	File *os.File
+	// Real is the directory's own path as the kernel reports it.
+	Real string
+	// LeavesShare is true when the path went through a symlink that sits in a directory
 	// on a network or FUSE filesystem and the directory it finally resolves to is on
 	// another device than that directory: a link the share's writers can plant, leading
 	// out of the share.
-	leavesShare bool
+	LeavesShare bool
 }
 
-func (h *heldDir) close() { _ = h.file.Close() }
+// Close closes the held directory.
+func (h *HeldDir) Close() { _ = h.File.Close() }
 
-// fd is the descriptor of the held directory.
-func (h *heldDir) fd() int { return int(h.file.Fd()) }
-
-// procFdPath is the path of a held descriptor: the held directory itself, not a name.
-func procFdPath(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
+// Fd is the descriptor of the held directory.
+func (h *HeldDir) Fd() int { return int(h.File.Fd()) }
 
 const (
-	oPath         = 0x200000 // O_PATH on Linux; the syscall package does not export it
 	maxPathLinks  = 40
 	heldDirFlags  = oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC
 	heldNameFlags = oPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 	heldReadFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 )
 
-// resolveHeldDir resolves dir one component at a time from held directory descriptors
+// ResolveHeldDir resolves dir one component at a time from held directory descriptors
 // (openat, never following a link by itself), so no component is looked up by path twice and a
 // component swapped during the resolution cannot redirect it. A symlink found in a local
 // directory is the operator's own: its target is spliced in and checked the same way (40
 // links at most). A symlink found in a directory on a network or FUSE filesystem is a
 // link the share's writers can plant: it is followed, and the resolution is flagged
-// (leavesShare) when the final directory is on another device than the one that held the
+// (LeavesShare) when the final directory is on another device than the one that held the
 // link. ".." is opened physically from the held directory, never cleaned away from the
 // text of a target.
-func resolveHeldDir(dir string) (*heldDir, error) {
+func ResolveHeldDir(dir string) (*HeldDir, error) {
 	start, trail := "/", "/"
 	if !strings.HasPrefix(dir, "/") {
 		start, trail = ".", ""
@@ -102,7 +95,7 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 	}
 	// fail closes cur and returns the cause the lookup by path gave before the held
 	// resolution: the operation and the path walked so far, never a descriptor path.
-	fail := func(op, name string, err error) (*heldDir, error) {
+	fail := func(op, name string, err error) (*HeldDir, error) {
 		_ = syscall.Close(cur)
 		switch {
 		case errors.Is(err, syscall.ENOTDIR):
@@ -134,7 +127,7 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 			trail = filepath.Join(trail, name)
 		case syscall.S_IFLNK:
 			_ = syscall.Close(next)
-			target, err := os.Readlink(procFdPath(cur) + "/" + name)
+			target, err := os.Readlink(ProcFdPath(uintptr(cur)) + "/" + name)
 			if err != nil {
 				return fail("readlink", name, err)
 			}
@@ -168,10 +161,10 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 				return fail("lstat", name, syscall.ENOTDIR)
 			}
 			_ = syscall.Close(cur)
-			return nil, errNotADirectory
+			return nil, ErrNotADirectory
 		}
 	}
-	real, err := os.Readlink(procFdPath(cur))
+	real, err := os.Readlink(ProcFdPath(uintptr(cur)))
 	if err != nil {
 		return fail("readlink", "", err)
 	}
@@ -189,7 +182,7 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 			}
 		}
 	}
-	return &heldDir{file: os.NewFile(uintptr(cur), real), real: real, leavesShare: leavesShare}, nil
+	return &HeldDir{File: os.NewFile(uintptr(cur), real), Real: real, LeavesShare: leavesShare}, nil
 }
 
 // openHeldComponent opens name under the held directory cur. A real open for reading goes
@@ -218,4 +211,13 @@ func splitPathComponents(p string) []string {
 		}
 	}
 	return out
+}
+
+// SetHeldProbesForTest replaces the filesystem-type and device checks, so a test can stand
+// a local directory in for a share (no unprivileged test can mount one). It returns the
+// restore func. Test-only, not safe for concurrent use.
+func SetHeldProbesForTest(isShared func(fd int) (bool, error), device func(fd int) (uint64, error)) (restore func()) {
+	prevShared, prevDev := dirIsShared, dirDevice
+	dirIsShared, dirDevice = isShared, device
+	return func() { dirIsShared, dirDevice = prevShared, prevDev }
 }

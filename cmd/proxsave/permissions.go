@@ -23,6 +23,9 @@ import (
 	"github.com/tis24dev/proxsave/internal/ui/theme"
 )
 
+// resolveHeld is safefs.ResolveHeldDir; a seam so a test can make the resolution finish late.
+var resolveHeld = safefs.ResolveHeldDir
+
 // fsIoTimeoutDuration converts the configured FS_IO_TIMEOUT into a per-operation
 // duration for safefs. A non-positive value (the explicit FS_IO_TIMEOUT=0 opt-out)
 // yields 0, which safefs treats as unbounded; the config default is 30s.
@@ -111,7 +114,7 @@ func applyBackupPermissionsOutcome(ctx context.Context, cfg *config.Config, logg
 }
 
 // applyPermissionsOnDir runs the pass on one configured directory. The directory is
-// resolved from held descriptors (resolveHeldDir) and everything after that, detection
+// resolved from held descriptors (safefs.ResolveHeldDir) and everything after that, detection
 // and the walk, goes through the held directory itself, so what happens to the names
 // above it afterwards cannot redirect a chown or chmod. A path that goes through a
 // symlink on a network or FUSE filesystem and ends outside that filesystem is a link its
@@ -120,7 +123,7 @@ func applyBackupPermissionsOutcome(ctx context.Context, cfg *config.Config, logg
 func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetector *storage.FilesystemDetector, name, dir string, uid, gid int, timeout time.Duration, dryRun bool, outcome *backupPermissionsOutcome) {
 	// The configured root alone is resolved; symlinks inside it stay unfollowed.
 	// A failure to resolve it is a failure to read it.
-	held, err := safefs.Run(ctx, "resolve", dir, timeout, func() (*heldDir, error) {
+	held, err := safefs.Run(ctx, "resolve", dir, timeout, func() (*safefs.HeldDir, error) {
 		return resolveHeld(dir)
 	})
 	if err != nil {
@@ -131,7 +134,7 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 		case os.IsNotExist(err):
 			logger.Skip("Permissions: directory does not exist: %s", dir)
 			outcome.documentedSkip = true
-		case errors.Is(err, errNotADirectory):
+		case errors.Is(err, safefs.ErrNotADirectory):
 			logger.Skip("Permissions: path is not a directory, skipping: %s", dir)
 			outcome.documentedSkip = true
 		default:
@@ -140,20 +143,20 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 		}
 		return
 	}
-	defer held.close()
+	defer held.Close()
 
-	if held.leavesShare {
-		logger.Debug("Permissions: %s goes through a symlink on a shared filesystem and resolves to %s, on another device than the directory that holds the link", dir, held.real)
-		logger.Info("  %s: symlink to %s, outside the share", name, held.real)
+	if held.LeavesShare {
+		logger.Debug("Permissions: %s goes through a symlink on a shared filesystem and resolves to %s, on another device than the directory that holds the link", dir, held.Real)
+		logger.Info("  %s: symlink to %s, outside the share", name, held.Real)
 		logger.Warning("%s %s permissions: not applied", theme.SymbolWarning, name)
 		outcome.skipped = append(outcome.skipped, name+" is outside the share")
 		return
 	}
-	if held.real != dir {
-		logger.Debug("Permissions: %s resolves to %s; detecting and walking the resolved directory", dir, held.real)
+	if held.Real != dir {
+		logger.Debug("Permissions: %s resolves to %s; detecting and walking the resolved directory", dir, held.Real)
 	}
 
-	heldPath := procFdPath(held.fd())
+	heldPath := safefs.ProcFdPath(uintptr(held.Fd()))
 	fsInfo, err := fsDetector.DetectFilesystem(ctx, heldPath)
 	if err != nil {
 		cause := strings.ReplaceAll(err.Error(), heldPath, dir)
@@ -172,7 +175,7 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 	}
 
 	// A dry run walks nothing, and its line keeps naming the configured path.
-	display := held.real
+	display := held.Real
 	var root *os.Root
 	if dryRun {
 		display = dir
@@ -208,14 +211,14 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 
 // applyHeldDirOnly gives the held directory the owner and the 0750 mode the walk gives a
 // directory, for a directory the walk could not open. A failure is DEBUG, as in the walk.
-func applyHeldDirOnly(ctx context.Context, held *heldDir, display string, uid, gid int, timeout time.Duration, logger *logging.Logger) {
+func applyHeldDirOnly(ctx context.Context, held *safefs.HeldDir, display string, uid, gid int, timeout time.Duration, logger *logging.Logger) {
 	if _, err := safefs.Run(ctx, "lchown", display, timeout, func() (struct{}, error) {
-		return struct{}{}, safefs.ChownHeld(held.file, display, uid, gid)
+		return struct{}{}, safefs.ChownHeld(held.File, display, uid, gid)
 	}); err != nil {
 		logger.Debug("chown failed on %s: %v", display, err)
 	}
 	if _, err := safefs.Run(ctx, "chmod", display, timeout, func() (struct{}, error) {
-		return struct{}{}, safefs.ChmodHeld(held.file, display, 0o750)
+		return struct{}{}, safefs.ChmodHeld(held.File, display, 0o750)
 	}); err != nil {
 		logger.Debug("chmod failed on %s: %v", display, err)
 	}
