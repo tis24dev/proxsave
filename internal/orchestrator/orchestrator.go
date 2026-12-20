@@ -1382,6 +1382,22 @@ func copyFileWithPerm(fs FS, src, dest string, perm os.FileMode) (err error) {
 	return out.Sync()
 }
 
+// copyFileReplacing is copyFileWithPerm for a destination on a share another host can
+// write: the copy goes to an exclusive random temp in the destination directory and is
+// renamed over dest, so a symlink planted at the predictable name is replaced, never
+// followed. perm is set with fchmod on the descriptor.
+func copyFileReplacing(fs FS, src, dest string, perm os.FileMode) (err error) {
+	if fs == nil {
+		fs = osFS{}
+	}
+	in, err := fs.Open(src)
+	if err != nil {
+		return err
+	}
+	defer closeIntoErr(&err, in, "close source file")
+	return safefs.CopyReplacing(fs, dest, in, perm)
+}
+
 // copyFileBounded is copyFile with an FS_IO_TIMEOUT bound on the dead-mount-prone
 // source read: a stalled source Open or a mid-stream read on a dead/stale mount
 // (e.g. a network BACKUP_PATH/SECONDARY_PATH) cannot wedge the copy in an

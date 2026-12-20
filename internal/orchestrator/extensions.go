@@ -33,18 +33,18 @@ func (o *Orchestrator) fsIoTimeout() time.Duration {
 
 // boundedCopyFile copies src to dest, bounding the whole open(src)+open(dest)+
 // io.Copy+Sync as a single unit via safefs so a dead/stale mount on EITHER endpoint
-// cannot wedge the caller. It delegates to the shared copyFile (preserving the FS
-// seam) and leaves that generic helper untouched. timeout<=0 means unbounded
-// (FS_IO_TIMEOUT=0 opt-out). On timeout safefs abandons the worker goroutine (the
+// cannot wedge the caller. It delegates to copyFileReplacing (preserving the FS seam):
+// dest is on a share another host can write, so the copy goes through a temp file
+// renamed over dest. timeout<=0 means unbounded (FS_IO_TIMEOUT=0 opt-out). On timeout safefs abandons the worker goroutine (the
 // kernel call is not cancelled; fds are reclaimed at process exit) and returns a
 // *safefs.TimeoutError wrapping safefs.ErrTimeout. Intended for best-effort
 // shipping of the (small) run log, not for completeness-critical restore copies.
 func boundedCopyFile(ctx context.Context, fs FS, src, dest string, timeout time.Duration) error {
 	if timeout <= 0 {
-		return copyFile(fs, src, dest)
+		return copyFileReplacing(fs, src, dest, 0o640)
 	}
 	_, err := safefs.Run(ctx, "logcopy", dest, timeout, func() (struct{}, error) {
-		return struct{}{}, copyFile(fs, src, dest)
+		return struct{}{}, copyFileReplacing(fs, src, dest, 0o640)
 	})
 	return err
 }

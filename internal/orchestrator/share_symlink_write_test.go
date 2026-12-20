@@ -1,0 +1,126 @@
+package orchestrator
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tis24dev/proxsave/internal/backup"
+)
+
+// plantSymlink makes dest a symlink to a local file holding "keep", the way a host
+// that writes the share would, and returns that file.
+func plantSymlink(t *testing.T, dest string) string {
+	t.Helper()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, dest); err != nil {
+		t.Fatal(err)
+	}
+	return victim
+}
+
+func requireVictimUntouched(t *testing.T, victim string) {
+	t.Helper()
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "keep" {
+		t.Fatalf("the file the planted link names was changed: %q, %v", b, err)
+	}
+}
+
+func requireRegularMode(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm() != mode {
+		t.Fatalf("%s is %v, want a regular file with mode %o", path, fi.Mode(), mode)
+	}
+}
+
+func requireNoTempLeft(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			t.Errorf("leftover temp file %s", e.Name())
+		}
+	}
+}
+
+func TestBoundedCopyFileDoesNotFollowPlantedSymlink(t *testing.T) {
+	share := t.TempDir()
+	src := filepath.Join(t.TempDir(), "run.log")
+	if err := os.WriteFile(src, []byte("log body"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(share, "backup-host-20261220-020000.log")
+	victim := plantSymlink(t, dest)
+
+	if err := boundedCopyFile(context.Background(), osFS{}, src, dest, 5*time.Second); err != nil {
+		t.Fatalf("boundedCopyFile: %v", err)
+	}
+	requireVictimUntouched(t, victim)
+	requireRegularMode(t, dest, 0o640)
+	if b, _ := os.ReadFile(dest); string(b) != "log body" {
+		t.Fatalf("dest holds %q", b)
+	}
+	requireNoTempLeft(t, share)
+}
+
+func TestWriteArchiveChecksumDoesNotFollowPlantedSymlink(t *testing.T) {
+	share := t.TempDir()
+	archive := filepath.Join(share, "h-backup-20261220-020000.tar")
+	checksumPath := archive + ".sha256"
+	victim := plantSymlink(t, checksumPath)
+
+	o := New(newTestLogger(), false)
+	err := o.writeArchiveChecksum(&backupWorkspace{fs: osFS{}}, &backupArtifacts{archivePath: archive, checksumPath: checksumPath}, "abc")
+	if err != nil {
+		t.Fatalf("writeArchiveChecksum: %v", err)
+	}
+	requireVictimUntouched(t, victim)
+	requireRegularMode(t, checksumPath, backup.ArtifactFilePerm)
+	requireNoTempLeft(t, share)
+}
+
+func TestWriteLegacyMetadataAliasDoesNotFollowPlantedSymlink(t *testing.T) {
+	share := t.TempDir()
+	archive := filepath.Join(share, "h-backup-20261220-020000.tar")
+	manifest := archive + ".manifest.json"
+	if err := os.WriteFile(manifest, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alias := archive + ".metadata"
+	victim := plantSymlink(t, alias)
+
+	o := New(newTestLogger(), false)
+	o.writeLegacyMetadataAlias(&backupWorkspace{fs: osFS{}}, &backupArtifacts{archivePath: archive, manifestPath: manifest})
+
+	requireVictimUntouched(t, victim)
+	requireRegularMode(t, alias, backup.ArtifactFilePerm)
+	requireNoTempLeft(t, share)
+}
+
+// createTempFailFS fails the exclusive temp every share-resident write now goes through
+// (the seam writeFileFailFS fails for the old direct write).
+type createTempFailFS struct {
+	FS
+	dir string
+	err error
+}
+
+func (f createTempFailFS) CreateTemp(dir, pattern string) (*os.File, error) {
+	if filepath.Clean(dir) == filepath.Clean(f.dir) {
+		return nil, f.err
+	}
+	return f.FS.CreateTemp(dir, pattern)
+}

@@ -208,3 +208,27 @@ func TestLoadManifestInvalidFile(t *testing.T) {
 		t.Fatal("expected LoadManifest to fail for invalid JSON")
 	}
 }
+
+func TestCreateManifestDoesNotFollowPlantedSymlink(t *testing.T) {
+	share := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(share, "h-backup-20261220-020000.tar.manifest.json")
+	if err := os.Symlink(victim, out); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := logging.New(types.LogLevelError, false)
+	if err := CreateManifest(context.Background(), logger, &Manifest{ArchivePath: "x"}, out); err != nil {
+		t.Fatalf("CreateManifest: %v", err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatalf("the file the planted link names was changed: %q", b)
+	}
+	fi, err := os.Lstat(out)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("manifest is %v, %v; want a regular 0600 file", fi, err)
+	}
+}

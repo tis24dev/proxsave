@@ -286,7 +286,7 @@ func TestVerifyAndWriteBackupArtifacts_DiscardedPartialClearsArchiveStats(t *tes
 func TestVerifyAndWriteBackupArtifacts_FailureAfterPromoteKeepsArchiveStats(t *testing.T) {
 	f := newDiscardedArchiveFixture(t, context.Background(), false, nil)
 	writeErr := errors.New("F2 fixture: checksum sidecar refused")
-	f.workspace.fs = writeFileFailFS{FS: f.workspace.fs, failPath: f.artifacts.checksumPath, err: writeErr}
+	f.workspace.fs = createTempFailFS{FS: f.workspace.fs, dir: filepath.Dir(f.artifacts.checksumPath), err: writeErr}
 
 	err := f.orch.verifyAndWriteBackupArtifacts(f.run, f.workspace, f.artifacts)
 

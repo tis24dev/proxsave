@@ -273,7 +273,7 @@ func TestWriteArchiveChecksumPropagatesWriteError(t *testing.T) {
 	t.Cleanup(func() { _ = fakeFS.Cleanup() })
 
 	err := orch.writeArchiveChecksum(
-		&backupWorkspace{fs: writeFileFailFS{FS: fakeFS, failPath: checksumPath, err: writeErr}},
+		&backupWorkspace{fs: createTempFailFS{FS: fakeFS, dir: filepath.Dir(checksumPath), err: writeErr}},
 		&backupArtifacts{archivePath: "/backups/test.tar", checksumPath: checksumPath},
 		"abc123",
 	)

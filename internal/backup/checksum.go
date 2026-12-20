@@ -164,7 +164,10 @@ func CreateManifest(ctx context.Context, logger *logging.Logger, manifest *Manif
 
 	// Write manifest file (owner-only; the integrity manifest is verified by
 	// proxsave itself, it carries no group/world reader).
-	if err := os.WriteFile(outputPath, data, 0o600); err != nil {
+	// Through an exclusive temp renamed over outputPath: outputPath may be on a share
+	// another host writes, and a symlink planted at its name must be replaced, never
+	// followed.
+	if err := safefs.WriteFileReplacing(nil, outputPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write manifest file: %w", err)
 	}
 
