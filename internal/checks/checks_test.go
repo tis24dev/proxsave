@@ -1944,3 +1944,69 @@ func TestCheckSingleDisk_ErrorsOnMissingPath(t *testing.T) {
 		t.Fatalf("expected checkSingleDisk to error on missing path")
 	}
 }
+
+// TestCheckPermissions_DoesNotFollowPlantedProbeSymlink: BACKUP_PATH and LOG_PATH may be
+// on a share another host writes. A symlink planted at the old predictable probe name
+// must not be opened.
+func TestCheckPermissions_DoesNotFollowPlantedProbeSymlink(t *testing.T) {
+	logger := logging.New(types.LogLevelInfo, false)
+	logger.SetOutput(io.Discard)
+
+	backupDir := t.TempDir()
+	logDir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{backupDir, logDir} {
+		if err := os.Symlink(victim, filepath.Join(dir, fmt.Sprintf(".permission_test_%d", os.Getpid()))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result := NewChecker(logger, GetDefaultCheckerConfig(backupDir, logDir, t.TempDir())).CheckPermissions()
+	if !result.Passed {
+		t.Fatalf("expected CheckPermissions to pass, got: %v", result.Error)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatalf("the file the planted link names was changed: %q", b)
+	}
+}
+
+// TestCheckPermissions_RemovesEveryProbeIncludingRetries: each attempt creates its own
+// random probe, so each one has to be removed.
+func TestCheckPermissions_RemovesEveryProbeIncludingRetries(t *testing.T) {
+	logger := logging.New(types.LogLevelInfo, false)
+	logger.SetOutput(io.Discard)
+
+	backupDir := t.TempDir()
+	logDir := t.TempDir()
+	config := GetDefaultCheckerConfig(backupDir, logDir, t.TempDir())
+
+	origClose := closeTestFile
+	t.Cleanup(func() { closeTestFile = origClose })
+	closeEIOs := 0
+	closeTestFile = func(f *os.File) error {
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if closeEIOs < 2 {
+			closeEIOs++
+			return syscall.EIO
+		}
+		return nil
+	}
+
+	if result := NewChecker(logger, config).CheckPermissions(); !result.Passed {
+		t.Fatalf("expected CheckPermissions to pass, got: %v", result.Error)
+	}
+	for _, dir := range []string{backupDir, logDir} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			t.Errorf("probe left behind in %s: %s", dir, e.Name())
+		}
+	}
+}

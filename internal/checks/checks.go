@@ -19,10 +19,14 @@ import (
 	"github.com/tis24dev/proxsave/internal/ui/theme"
 )
 
-// createTestFile is a small indirection over os.Create used by permission
-// checks to allow tests to inject controlled failures (e.g., EIO) without
-// depending on specific filesystem behavior.
-var createTestFile = os.Create
+// createTestFile is a small indirection used by permission checks to allow tests to
+// inject controlled failures (e.g., EIO) without depending on specific filesystem
+// behavior. name is a directory plus a CreateTemp pattern: the default creates an
+// exclusive random file there, so a symlink another host planted on a share at a
+// predictable probe name is never opened.
+var createTestFile = func(name string) (*os.File, error) {
+	return os.CreateTemp(filepath.Dir(name), filepath.Base(name))
+}
 var closeTestFile = func(f *os.File) error { return f.Close() }
 
 var (
@@ -585,6 +589,13 @@ func (c *Checker) removePartialLockFile(lockPath string) {
 	}
 }
 
+// removeProbe removes one permission probe file.
+func (c *Checker) removeProbe(path string) {
+	if err := osRemove(path); err != nil {
+		c.logger.Warning("Failed to remove test file %s: %v", path, err)
+	}
+}
+
 // CheckPermissions verifies write permissions on required directories
 func (c *Checker) CheckPermissions() CheckResult {
 	result := CheckResult{
@@ -601,7 +612,7 @@ func (c *Checker) CheckPermissions() CheckResult {
 	for _, dir := range dirs {
 		c.logger.Debug("Checking permissions: %s", dir)
 		// Check if directory is writable
-		testFile := filepath.Join(dir, fmt.Sprintf(".permission_test_%d", os.Getpid()))
+		testFile := filepath.Join(dir, ".permission_test_*")
 
 		if c.config.DryRun {
 			c.logger.Debug("[DRY RUN] Would test write permission in: %s", dir)
@@ -613,7 +624,11 @@ func (c *Checker) CheckPermissions() CheckResult {
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			f, err := createTestFile(testFile)
 			if err == nil {
-				if closeErr := closeTestFile(f); closeErr != nil {
+				// Every attempt has a probe of its own: remove it whatever the close says.
+				probe := f.Name()
+				closeErr := closeTestFile(f)
+				c.removeProbe(probe)
+				if closeErr != nil {
 					lastErr = closeErr
 					if errors.Is(closeErr, syscall.EIO) && attempt < maxAttempts {
 						c.logger.Warning("I/O error while closing permission test file in %s (attempt %d/%d), will retry: %v",
@@ -668,10 +683,6 @@ func (c *Checker) CheckPermissions() CheckResult {
 		}
 
 		c.logger.Debug("Directory writable: %s", dir)
-		// Clean up test file
-		if err := osRemove(testFile); err != nil {
-			c.logger.Warning("Failed to remove test file %s: %v", testFile, err)
-		}
 	}
 
 	result.Passed = true
