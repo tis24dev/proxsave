@@ -228,17 +228,36 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 		// (e.g. an in-category name aliasing /etc/shadow) is never legitimate, so
 		// refuse it. Symlinks are intentionally NOT constrained this way: their
 		// targets legitimately point outside the category.
-		if selectiveMode && header.Typeflag == tar.TypeLink && !hardlinkTargetAllowed(opts.destRoot, header.Linkname, opts.categories) {
-			opts.logger.Warning("Refusing hardlink %s: target %s is outside the selected categories", header.Name, header.Linkname)
-			stats.filesFailed++
-			extractionLog.recordSkipped(header.Name, "hardlink target outside selected categories")
-			continue
+		// The source is resolved once, here, and that very path is what gets linked.
+		hardlinkFrom := ""
+		if header.Typeflag == tar.TypeLink {
+			if source, ok := hardlinkSource(opts.destRoot, header.Linkname); ok {
+				hardlinkFrom = source
+				if selectiveMode && !hardlinkSourceAllowed(opts.destRoot, header.Linkname, source, opts.categories) {
+					opts.logger.Warning("Refusing hardlink %s: target %s is outside the selected categories", header.Name, header.Linkname)
+					stats.filesFailed++
+					extractionLog.recordSkipped(header.Name, "hardlink target outside selected categories")
+					continue
+				}
+			} else if selectiveMode && !restoreEntryMatchesCategories(header.Linkname, opts.categories) {
+				opts.logger.Warning("Refusing hardlink %s: target %s is outside the selected categories", header.Name, header.Linkname)
+				stats.filesFailed++
+				extractionLog.recordSkipped(header.Name, "hardlink target outside selected categories")
+				continue
+			}
 		}
 		// A symlink restored from the backup is a leaf: an entry that would go
 		// through it, or alias it, is refused and counted as failed.
-		if via := links.through(header); via != "" {
+		if via := links.through(opts.destRoot, header); via != "" {
 			opts.logger.Warning("Failed to extract %s: %s is a symlink from this backup", header.Name, via)
 			stats.filesFailed++
+			continue
+		}
+		// The directory the entry is written into must still be a selected one once
+		// the symlinks the host has are followed.
+		if selectiveMode && !isDedupManifestEntry(header.Name) && !entryParentAllowed(opts.destRoot, header.Name, opts.categories) {
+			stats.filesSkipped++
+			extractionLog.recordSkipped(header.Name, "does not match any selected category")
 			continue
 		}
 		// The skip policy also holds for the path the entry really reaches when a
@@ -250,13 +269,13 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 				continue
 			}
 		}
-		if err := extractTarEntry(tarReader, header, opts.destRoot, opts.logger); err != nil {
+		if err := extractTarEntryFrom(tarReader, header, opts.destRoot, opts.logger, hardlinkFrom); err != nil {
 			opts.logger.Warning("Failed to extract %s: %v", header.Name, err)
 			stats.filesFailed++
 			continue
 		}
 
-		links.record(header)
+		links.record(opts.destRoot, header)
 		stats.filesExtracted++
 		extractedSet[dedupCleanArchivePath(header.Name)] = true
 		extractionLog.recordRestored(header.Name)

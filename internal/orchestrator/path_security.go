@@ -117,9 +117,9 @@ func resolvePathRelativeToBaseWithinRootFS(fsys FS, destRoot, baseDir, candidate
 		if err != nil {
 			return "", err
 		}
-		return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalRoot, parts, true, maxPathSecuritySymlinkHops, candidate)
+		return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalRoot, parts, true, maxPathSecuritySymlinkHops, candidate, nil)
 	}
-	return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalBaseDir, splitTargetPath(candidate), true, maxPathSecuritySymlinkHops, candidate)
+	return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalBaseDir, splitTargetPath(candidate), true, maxPathSecuritySymlinkHops, candidate, nil)
 }
 
 func prepareRootPathsFS(fsys FS, destRoot string) (string, string, error) {
@@ -212,15 +212,16 @@ func resolvePathWithinPreparedRootFS(fsys FS, lexicalRoot, canonicalRoot, candid
 		return canonicalRoot, nil
 	}
 
-	return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalRoot, splitRelativePath(rel), allowMissingTail, hopsRemaining, candidateAbs)
+	return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalRoot, splitRelativePath(rel), allowMissingTail, hopsRemaining, candidateAbs, nil)
 }
 
 // walkPathWithinRootFS resolves parts, taken from start, component by component.
 // A symlink is expanded where it stands, so a ".." after it applies to the
 // directory it points to, as the kernel does. Popping above canonicalRoot is a
 // security error (a root of "/" has nothing above it, and the kernel keeps ".."
-// there), and so is a ".." after a component that does not exist.
-func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, parts []string, allowMissingTail bool, hopsRemaining int, candidateAbs string) (string, error) {
+// there), and so is a ".." after a component that does not exist. visit, when set,
+// sees every physical location before it is looked at, links being expanded included.
+func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, parts []string, allowMissingTail bool, hopsRemaining int, candidateAbs string, visit func(next string) error) (string, error) {
 	fsys = pathSecurityFS(fsys)
 	rootPrefix := restoreRootPrefix(canonicalRoot)
 	current := start
@@ -250,6 +251,11 @@ func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, par
 		// Containment before every Lstat, in this frame, for static analysers.
 		if !strings.HasPrefix(next, rootPrefix) {
 			return "", newPathSecurityError("resolved path escapes destination: %s", next)
+		}
+		if visit != nil {
+			if err := visit(next); err != nil {
+				return "", err
+			}
 		}
 		if missing {
 			current = next

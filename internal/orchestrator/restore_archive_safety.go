@@ -200,54 +200,97 @@ func canonicalRestoreEntryName(raw string) (string, error) {
 	return lead + clean, nil
 }
 
-// extractedLinks tracks the symlinks one extraction created, by cleaned name, with
-// the name each was stored under. A link restored from the backup is a leaf:
-// nothing is written through it.
+// extractedLinks tracks the symlinks one extraction created, by the physical
+// location each landed at, with the name each was stored under. A link restored
+// from the backup is a leaf: nothing is written through it, whatever name or host
+// symlink the entry reaches it by.
 type extractedLinks map[string]string
 
-// through returns the extracted symlink an entry would act through: one of its
-// parents, itself when it is a directory, and for a hardlink the link name or any
-// parent of it. It returns "" when the entry stays clear of them.
-func (l extractedLinks) through(h *tar.Header) string {
+// errCrossedExtractedLink carries the stored name of the link a walk crossed.
+type errCrossedExtractedLink struct{ stored string }
+
+func (e *errCrossedExtractedLink) Error() string { return "crosses " + e.stored }
+
+// landing returns the physical absolute path an entry name is written at, with the
+// symlinks the host or this run already has in its parent directories followed, and
+// in the name itself when followLast is set.
+func restoreEntryLanding(destRoot, name string, followLast bool) (landed, canonicalRoot string, err error) {
+	sanitized, err := normalizeRestoreEntryName(name)
+	if err != nil {
+		return "", "", err
+	}
+	_, canonicalRoot, err = prepareRootPathsFS(restoreFS, destRoot)
+	if err != nil {
+		return "", "", err
+	}
+	lexical := filepath.Join(canonicalRoot, filepath.FromSlash(sanitized))
+	if followLast {
+		landed, err = resolvePathWithinRootFS(restoreFS, destRoot, lexical)
+		return landed, canonicalRoot, err
+	}
+	parent, err := resolvePathWithinRootFS(restoreFS, destRoot, filepath.Dir(lexical))
+	if err != nil {
+		return "", "", err
+	}
+	return filepath.Join(parent, filepath.Base(lexical)), canonicalRoot, nil
+}
+
+// through returns the stored name of the extracted symlink an entry would act
+// through, walking its path one component at a time and expanding the host's own
+// symlinks on the way: a parent, the entry itself when it is a directory, and for a
+// hardlink the source or any parent of it. It returns "" when the entry stays clear.
+func (l extractedLinks) through(destRoot string, h *tar.Header) string {
 	if len(l) == 0 {
 		return ""
 	}
-	hit := func(name string, includeSelf bool) string {
-		clean := restoreEntryCleanName(name)
-		if clean == "" {
-			return ""
-		}
-		for _, anc := range properAncestors(clean) {
-			if stored, ok := l[anc]; ok {
-				return stored
-			}
-		}
-		if stored, ok := l[clean]; ok && includeSelf {
-			return stored
-		}
-		return ""
-	}
-	if via := hit(h.Name, h.Typeflag == tar.TypeDir); via != "" {
+	if via := l.crossed(destRoot, h.Name, h.Typeflag == tar.TypeDir); via != "" {
 		return via
 	}
 	if h.Typeflag == tar.TypeLink {
-		return hit(h.Linkname, true)
+		return l.crossed(destRoot, h.Linkname, true)
 	}
 	return ""
 }
 
-// record notes a written entry: a symlink becomes a leaf to protect, anything
-// else written under that name replaces it.
-func (l extractedLinks) record(h *tar.Header) {
-	clean := restoreEntryCleanName(h.Name)
-	if clean == "" {
+func (l extractedLinks) crossed(destRoot, name string, includeSelf bool) string {
+	sanitized, err := normalizeRestoreEntryName(name)
+	if err != nil {
+		return ""
+	}
+	lexicalRoot, canonicalRoot, err := prepareRootPathsFS(restoreFS, destRoot)
+	if err != nil {
+		return ""
+	}
+	parts := splitTargetPath(sanitized)
+	if !includeSelf && len(parts) > 0 {
+		parts = parts[:len(parts)-1]
+	}
+	visit := func(next string) error {
+		if stored, ok := l[next]; ok {
+			return &errCrossedExtractedLink{stored: stored}
+		}
+		return nil
+	}
+	_, err = walkPathWithinRootFS(restoreFS, lexicalRoot, canonicalRoot, canonicalRoot, parts, true, maxPathSecuritySymlinkHops, name, visit)
+	var hit *errCrossedExtractedLink
+	if errors.As(err, &hit) {
+		return hit.stored
+	}
+	return ""
+}
+
+// record notes a written entry at the location it landed: a symlink becomes a
+// leaf to protect, anything else written there replaces it.
+func (l extractedLinks) record(destRoot string, h *tar.Header) {
+	landed, _, err := restoreEntryLanding(destRoot, h.Name, false)
+	if err != nil {
 		return
 	}
 	if h.Typeflag == tar.TypeSymlink {
-		l[clean] = h.Name
+		l[landed] = h.Name
 		return
 	}
-	delete(l, clean)
+	delete(l, landed)
 }
 
 // canonicalizeRestoreHeader rewrites the name of a header, and the link name of a
@@ -280,19 +323,7 @@ func restoreEntryResolvedName(destRoot, name string, followLast bool) (resolved 
 	if err != nil {
 		return "", false
 	}
-	_, canonicalRoot, err := prepareRootPathsFS(restoreFS, destRoot)
-	if err != nil {
-		return "", false
-	}
-	lexical := filepath.Join(canonicalRoot, filepath.FromSlash(sanitized))
-	var landed string
-	if followLast {
-		landed, err = resolvePathWithinRootFS(restoreFS, destRoot, lexical)
-	} else {
-		var parent string
-		parent, err = resolvePathWithinRootFS(restoreFS, destRoot, filepath.Dir(lexical))
-		landed = filepath.Join(parent, filepath.Base(lexical))
-	}
+	landed, canonicalRoot, err := restoreEntryLanding(destRoot, name, followLast)
 	if err != nil {
 		return "", false
 	}
@@ -307,16 +338,12 @@ func restoreEntryResolvedName(destRoot, name string, followLast bool) (resolved 
 	return rel, true
 }
 
-// hardlinkTargetAllowed reports whether a hardlink may alias link in a selective
-// restore: the target belongs to a selected category by its name, and still does
-// at the path it really resolves to when a host symlink is on the way. A category
-// path behind the same host symlink (a merged /usr, /lib -> usr/lib) counts.
-func hardlinkTargetAllowed(destRoot, link string, categories []Category) bool {
-	if !restoreEntryMatchesCategories(link, categories) {
-		return false
-	}
-	resolved, moved := restoreEntryResolvedName(destRoot, link, false)
-	if !moved || restoreEntryMatchesCategories(resolved, categories) {
+// resolvedNameAllowed reports whether the archive-relative name resolved, where an
+// entry really lands, belongs to a selected category: by its own spelling, or as a
+// category path that sits behind the same host symlink (a merged /usr, /lib ->
+// usr/lib) does.
+func resolvedNameAllowed(destRoot, resolved string, categories []Category) bool {
+	if restoreEntryMatchesCategories(resolved, categories) {
 		return true
 	}
 	for _, cat := range categories {
@@ -337,4 +364,48 @@ func hardlinkTargetAllowed(destRoot, link string, categories []Category) bool {
 		}
 	}
 	return false
+}
+
+// entryParentAllowed reports whether the directory a selected entry is written
+// into, once host symlinks are followed, still belongs to a selected category.
+func entryParentAllowed(destRoot, name string, categories []Category) bool {
+	resolved, moved := restoreEntryResolvedName(destRoot, name, false)
+	return !moved || resolvedNameAllowed(destRoot, resolved, categories)
+}
+
+// hardlinkSource resolves the source of a hardlink the way extractHardlink does,
+// the last component followed, and returns the path the link call will receive.
+// ok is false when it cannot be resolved; extractHardlink then reports why.
+func hardlinkSource(destRoot, link string) (source string, ok bool) {
+	linkName := filepath.FromSlash(link)
+	if linkName == "" || filepath.Clean(linkName) == "." || filepath.IsAbs(linkName) {
+		return "", false
+	}
+	landed, _, err := restoreEntryLanding(destRoot, link, true)
+	if err != nil {
+		return "", false
+	}
+	return landed, true
+}
+
+// hardlinkSourceAllowed reports whether the resolved source of a hardlink belongs
+// to a selected category, as its name does.
+func hardlinkSourceAllowed(destRoot, link, source string, categories []Category) bool {
+	if !restoreEntryMatchesCategories(link, categories) {
+		return false
+	}
+	_, canonicalRoot, err := prepareRootPathsFS(restoreFS, destRoot)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(canonicalRoot, source)
+	if err != nil {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	sanitized, err := normalizeRestoreEntryName(link)
+	if err != nil || rel == sanitized {
+		return true
+	}
+	return resolvedNameAllowed(destRoot, rel, categories)
 }

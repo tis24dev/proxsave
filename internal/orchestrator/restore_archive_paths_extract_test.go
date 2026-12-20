@@ -220,8 +220,8 @@ func TestExtract_HostSymlinkParentIsJudgedOnTheResolvedPath(t *testing.T) {
 	if rpExists(filepath.Join(fs.Root, "etc", "proxmox-backup", "user.cfg")) {
 		t.Fatal("the PBS raw-file guard was bypassed through a host symlink")
 	}
-	if !rpExists(filepath.Join(fs.Root, "etc", "proxmox-backup", "other.cfg")) {
-		t.Fatal("an honest entry below a host symlink must still be restored")
+	if rpExists(filepath.Join(fs.Root, "etc", "proxmox-backup", "other.cfg")) {
+		t.Fatal("an entry left the selected categories through a host symlink")
 	}
 }
 
@@ -450,5 +450,150 @@ func TestExtract_HardlinkToANameThatWasASymlinkButIsAFileNowIsAllowed(t *testing
 	}
 	if !rpExists(filepath.Join(root, "etc", "ssh", "alias")) {
 		t.Fatal("the hardlink to the replaced name was refused")
+	}
+}
+
+// Gap: the hardlink source is the path Link receives, with its last component
+// followed. A host symlink inside the category must not carry the alias out of it.
+func TestExtract_HardlinkSourceThatIsAHostSymlinkOutOfTheCategoryIsRefused(t *testing.T) {
+	rpUseRealFS(t)
+	root := rpRoot(t)
+	rpMkdirs(t, root, "etc/ssh", "etc/secret")
+	rpWrite(t, root, "etc/secret/shadow", "secret")
+	if err := os.Symlink(filepath.Join(root, "etc", "secret", "shadow"), filepath.Join(root, "etc", "ssh", "x")); err != nil {
+		t.Fatal(err)
+	}
+	archive := rpWriteTar(t, []rpEntry{rpHard("./etc/ssh/alias", "etc/ssh/x")})
+	cat := rpCustomCategory("ssh", "./etc/ssh/")
+	if _, err := rpSelective(t, archive, root, []Category{cat}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rpExists(filepath.Join(root, "etc", "ssh", "alias")) {
+		t.Fatal("the target of a host symlink outside the category was aliased")
+	}
+}
+
+// Gap: a link this run creates behind a host alias is still a leaf under any name.
+func TestExtract_WriteThroughALinkCreatedBehindAHostAliasIsRefused(t *testing.T) {
+	for name, extract := range map[string]func(t *testing.T, archive, root string) error{
+		"selective": func(t *testing.T, archive, root string) error {
+			cats := []Category{rpCustomCategory("lib", "./usr/lib/", "./lib/")}
+			_, err := rpSelective(t, archive, root, cats, false)
+			return err
+		},
+		"plain": func(t *testing.T, archive, root string) error {
+			logger, _ := rpLogger()
+			return extractPlainArchive(context.Background(), archive, root, logger, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rpUseRealFS(t)
+			root := rpRoot(t)
+			rpMkdirs(t, root, "usr/lib", "etc/cron.d")
+			if err := os.Symlink("usr/lib", filepath.Join(root, "lib")); err != nil {
+				t.Fatal(err)
+			}
+			archive := rpWriteTar(t, []rpEntry{
+				rpSym("./usr/lib/x", filepath.Join(root, "etc", "cron.d")),
+				rpFile("./lib/x/evil", "pwn"),
+				rpDir("./lib/x/"),
+				rpHard("./lib/alias", "lib/x"),
+				rpFile("./lib/ok", "ok"),
+			})
+			if err := extract(t, archive, root); err != nil {
+				t.Fatal(err)
+			}
+			if rpExists(filepath.Join(root, "etc", "cron.d", "evil")) {
+				t.Fatal("a file was written through a link this run created")
+			}
+			if rpExists(filepath.Join(root, "usr", "lib", "alias")) {
+				t.Fatal("a hardlink to a link this run created was made")
+			}
+			if !rpExists(filepath.Join(root, "usr", "lib", "ok")) {
+				t.Fatal("the honest entry below the host alias was not restored")
+			}
+		})
+	}
+}
+
+func TestExtract_RefusalNamesTheSymlinkAsStoredInTheArchive(t *testing.T) {
+	rpUseRealFS(t)
+	logger, buf := rpLogger()
+	root := rpRoot(t)
+	rpMkdirs(t, root, "usr/lib", "etc/cron.d")
+	if err := os.Symlink("usr/lib", filepath.Join(root, "lib")); err != nil {
+		t.Fatal(err)
+	}
+	archive := rpWriteTar(t, []rpEntry{
+		rpSym("./usr/lib/x", filepath.Join(root, "etc", "cron.d")),
+		rpFile("./lib/x/evil", "pwn"),
+	})
+	if err := extractPlainArchive(context.Background(), archive, root, logger, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Failed to extract ./lib/x/evil: ./usr/lib/x is a symlink from this backup"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+}
+
+// The category check also holds for the directory a host symlink leads to.
+func TestExtract_EntryBelowAHostSymlinkLeadingOutOfTheCategoriesIsSkipped(t *testing.T) {
+	rpUseRealFS(t)
+	root := rpRoot(t)
+	rpMkdirs(t, root, "etc/ssh", "etc/cron.d")
+	if err := os.Symlink(filepath.Join(root, "etc", "cron.d"), filepath.Join(root, "etc", "ssh", "h")); err != nil {
+		t.Fatal(err)
+	}
+	archive := rpWriteTar(t, []rpEntry{rpFile("./etc/ssh/h/evil", "pwn"), rpFile("./etc/ssh/ok", "ok")})
+	cat := rpCustomCategory("ssh", "./etc/ssh/")
+	if _, err := rpSelective(t, archive, root, []Category{cat}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rpExists(filepath.Join(root, "etc", "cron.d", "evil")) {
+		t.Fatal("an entry left the selected categories through a host symlink")
+	}
+	if !rpExists(filepath.Join(root, "etc", "ssh", "ok")) {
+		t.Fatal("the honest entry was not restored")
+	}
+}
+
+func TestExtract_PlainHardlinkInsideTheCategoryIsStillCreated(t *testing.T) {
+	rpUseRealFS(t)
+	root := rpRoot(t)
+	archive := rpWriteTar(t, []rpEntry{
+		rpDir("./etc/ssh/"),
+		rpFile("./etc/ssh/real", "r"),
+		rpHard("./etc/ssh/alias", "etc/ssh/real"),
+	})
+	cat := rpCustomCategory("ssh", "./etc/ssh/")
+	if _, err := rpSelective(t, archive, root, []Category{cat}, true); err != nil {
+		t.Fatal(err)
+	}
+	a, err1 := os.Stat(filepath.Join(root, "etc", "ssh", "real"))
+	b, err2 := os.Stat(filepath.Join(root, "etc", "ssh", "alias"))
+	if err1 != nil || err2 != nil || !os.SameFile(a, b) {
+		t.Fatalf("hardlink not created: %v %v", err1, err2)
+	}
+}
+
+// The same leaf, reached by the other name: created through the host alias, written
+// through the real directory.
+func TestExtract_LinkCreatedThroughAHostAliasIsALeafUnderTheRealName(t *testing.T) {
+	rpUseRealFS(t)
+	root := rpRoot(t)
+	rpMkdirs(t, root, "usr/lib", "etc/cron.d")
+	if err := os.Symlink("usr/lib", filepath.Join(root, "lib")); err != nil {
+		t.Fatal(err)
+	}
+	archive := rpWriteTar(t, []rpEntry{
+		rpSym("./lib/x", filepath.Join(root, "etc", "cron.d")),
+		rpFile("./usr/lib/x/evil", "pwn"),
+	})
+	logger, _ := rpLogger()
+	if err := extractPlainArchive(context.Background(), archive, root, logger, nil); err != nil {
+		t.Fatal(err)
+	}
+	if rpExists(filepath.Join(root, "etc", "cron.d", "evil")) {
+		t.Fatal("a file was written through a link this run created")
 	}
 }

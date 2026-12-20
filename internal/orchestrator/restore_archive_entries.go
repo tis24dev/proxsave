@@ -18,6 +18,12 @@ const restoreTempPattern = ".proxsave-tmp-*"
 
 // extractTarEntry extracts a single TAR entry, preserving all attributes including atime/ctime
 func extractTarEntry(tarReader *tar.Reader, header *tar.Header, destRoot string, logger *logging.Logger) error {
+	return extractTarEntryFrom(tarReader, header, destRoot, logger, "")
+}
+
+// extractTarEntryFrom is extractTarEntry for a caller that already resolved the
+// source of a hardlink and checked it: that very path is what gets linked.
+func extractTarEntryFrom(tarReader *tar.Reader, header *tar.Header, destRoot string, logger *logging.Logger, hardlinkSource string) error {
 	target, cleanDestRoot, err := sanitizeRestoreEntryTargetWithFS(restoreFS, destRoot, header.Name)
 	if err != nil {
 		return err
@@ -46,7 +52,7 @@ func extractTarEntry(tarReader *tar.Reader, header *tar.Header, destRoot string,
 		return fmt.Errorf("create parent directory: %w", err)
 	}
 
-	return extractTypedTarEntry(tarReader, header, target, cleanDestRoot, logger)
+	return extractTypedTarEntry(tarReader, header, target, cleanDestRoot, logger, hardlinkSource)
 }
 
 // resolvedGuardTarget returns target with the symlinks of its parent directories
@@ -83,7 +89,7 @@ func shouldSkipRestoreEntryTarget(header *tar.Header, target, cleanDestRoot stri
 	return false, nil
 }
 
-func extractTypedTarEntry(tarReader *tar.Reader, header *tar.Header, target, cleanDestRoot string, logger *logging.Logger) error {
+func extractTypedTarEntry(tarReader *tar.Reader, header *tar.Header, target, cleanDestRoot string, logger *logging.Logger, hardlinkSource string) error {
 	switch header.Typeflag {
 	case tar.TypeDir:
 		return extractDirectory(target, header, logger)
@@ -92,7 +98,7 @@ func extractTypedTarEntry(tarReader *tar.Reader, header *tar.Header, target, cle
 	case tar.TypeSymlink:
 		return extractSymlink(target, header, cleanDestRoot, logger)
 	case tar.TypeLink:
-		return extractHardlink(target, header, cleanDestRoot)
+		return extractHardlinkFrom(target, header, cleanDestRoot, hardlinkSource)
 	default:
 		logger.Debug("Skipping unsupported file type %d: %s", header.Typeflag, header.Name)
 		return nil
@@ -257,6 +263,12 @@ func extractSymlink(target string, header *tar.Header, destRoot string, logger *
 
 // extractHardlink creates a hard link
 func extractHardlink(target string, header *tar.Header, destRoot string) error {
+	return extractHardlinkFrom(target, header, destRoot, "")
+}
+
+// extractHardlinkFrom links source when the caller resolved and checked it, and
+// resolves the link name itself when source is empty.
+func extractHardlinkFrom(target string, header *tar.Header, destRoot, source string) error {
 	// Validate hard link target
 	linkName := filepath.FromSlash(header.Linkname)
 	if linkName == "" || filepath.Clean(linkName) == "." {
@@ -269,9 +281,13 @@ func extractHardlink(target string, header *tar.Header, destRoot string) error {
 	}
 
 	// Resolve and validate the hard link target stays within extraction root.
-	linkTarget, err := resolvePathWithinRootFS(restoreFS, destRoot, linkName)
-	if err != nil {
-		return fmt.Errorf("hardlink target escapes root: %s -> %s: %w", header.Name, linkName, err)
+	linkTarget := source
+	if linkTarget == "" {
+		var err error
+		linkTarget, err = resolvePathWithinRootFS(restoreFS, destRoot, linkName)
+		if err != nil {
+			return fmt.Errorf("hardlink target escapes root: %s -> %s: %w", header.Name, linkName, err)
+		}
 	}
 	// Redundant prefix containment on the resolved target: resolvePathWithinRootFS
 	// already guarantees it, but the check has to be in this frame for static
