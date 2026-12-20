@@ -336,20 +336,62 @@ func lchmodInRoot(root, path string, mode os.FileMode) error {
 		return err
 	}
 	defer func() { _ = r.Close() }()
-	dir, base := filepath.Split(rel)
-	if dir == "" {
-		dir = "."
+	return fchmodNoFollowIn(r, rel, path, mode, false, false)
+}
+
+// ChmodNoFollowIn sets the mode of rel, a name inside the already open root r, on a
+// descriptor opened without following a symlink at the final component: openat with
+// O_NOFOLLOW|O_NONBLOCK on the directory that holds it (reached through r, so no
+// symlink leaves the root), then fchmod. os.Root.Chmod would follow a symlink that stays
+// inside the root; this never does. The descriptor must be of the type the caller saw (a
+// directory when wantDir, else a regular file), so an entry swapped for another type is
+// refused (ErrNotRegular) and not chmodded.
+func ChmodNoFollowIn(r *os.Root, rel string, mode os.FileMode, wantDir bool) error {
+	return fchmodNoFollowIn(r, rel, rel, mode, true, wantDir)
+}
+
+// fchmodNoFollowIn is the shared body of LchmodInRoot and ChmodNoFollowIn: checkType asks
+// for the fstat type check against wantDir.
+func fchmodNoFollowIn(r *os.Root, rel, path string, mode os.FileMode, checkType, wantDir bool) error {
+	rel = filepath.Clean(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return &os.PathError{Op: "lchmod", Path: path, Err: errors.New("path escapes from root")}
 	}
-	parent, err := r.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
+	var fd int
+	if rel == "." {
+		f, err := r.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		fd = int(f.Fd())
+	} else {
+		dir, base := filepath.Split(rel)
+		if dir == "" {
+			dir = "."
+		}
+		parent, err := r.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = parent.Close() }()
+		fd, err = syscall.Openat(int(parent.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return &os.PathError{Op: "openat", Path: path, Err: err}
+		}
+		defer func() { _ = syscall.Close(fd) }() // fchmod already applied; a close error on the fd is not meaningful
 	}
-	defer func() { _ = parent.Close() }()
-	fd, err := syscall.Openat(int(parent.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return &os.PathError{Op: "openat", Path: path, Err: err}
+	if checkType {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err != nil {
+			return &os.PathError{Op: "fstat", Path: path, Err: err}
+		}
+		isDir := st.Mode&syscall.S_IFMT == syscall.S_IFDIR
+		isReg := st.Mode&syscall.S_IFMT == syscall.S_IFREG
+		if (wantDir && !isDir) || (!wantDir && !isReg) {
+			return &os.PathError{Op: "fchmod", Path: path, Err: ErrNotRegular}
+		}
 	}
-	defer func() { _ = syscall.Close(fd) }() // fchmod already applied; a close error on the fd is not meaningful
 	if err := syscall.Fchmod(fd, chmodSyscallMode(mode)); err != nil {
 		return &os.PathError{Op: "fchmod", Path: path, Err: err}
 	}

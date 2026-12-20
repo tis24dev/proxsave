@@ -235,3 +235,44 @@ func TestPermissionsLinkLoopsStop(t *testing.T) {
 }
 
 var _ = syscall.S_ISUID
+
+// An entry swapped for a symlink that stays inside the root between the directory read and
+// the chmod must not have its target chmodded: the chmod opens the final component without
+// following, and the entry counts as failed.
+func TestWalkChmodDoesNotFollowAnInRootSymlinkSwappedInAfterTheRead(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	name := "pve1-backup-20261001-010101.tar.xz"
+	file := filepath.Join(dir, name)
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prev := rootChmod
+	t.Cleanup(func() { rootChmod = prev })
+	rootChmod = func(root *os.Root, rel string, mode os.FileMode, wantDir bool) error {
+		if rel == name { // the swap, after ReadDir saw a regular file
+			if err := os.Remove(file); err != nil {
+				t.Error(err)
+			}
+			if err := os.Symlink("target", file); err != nil {
+				t.Error(err)
+			}
+		}
+		return prev(root, rel, mode, wantDir)
+	}
+
+	failed, err := applyDirOwnershipRecursive(context.Background(), openTestRoot(t, dir), dir, os.Getuid(), os.Getgid(), 0, false, permWalkTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o644 {
+		t.Errorf("the link's target was chmodded: mode %o, want 0644", fi.Mode().Perm())
+	}
+	if failed != 1 {
+		t.Errorf("failed = %d, want the swapped entry counted once", failed)
+	}
+}

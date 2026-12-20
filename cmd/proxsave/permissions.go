@@ -237,7 +237,11 @@ func resolveUserGroupIDs(userName, groupName string) (int, int, error) {
 // such entries. err is the error that stopped the walk itself (a cancelled context).
 // rootChmod is the chmod of a walked entry, through the walk's root. A seam so a test can
 // make one entry fail: an unprivileged owner can chmod anything it owns.
-var rootChmod = func(root *os.Root, rel string, mode os.FileMode) error { return root.Chmod(rel, mode) }
+// It opens the final component without following a symlink and checks it is the type the
+// walk saw (a directory, or a regular file).
+var rootChmod = func(root *os.Root, rel string, mode os.FileMode, wantDir bool) error {
+	return safefs.ChmodNoFollowIn(root, rel, mode, wantDir)
+}
 
 func applyDirOwnershipRecursive(ctx context.Context, root *os.Root, display string, uid, gid int, timeout time.Duration, dryRun bool, logger *logging.Logger) (failed int, err error) {
 	if dryRun {
@@ -313,7 +317,7 @@ func applyOwnershipWalkEntry(ctx context.Context, root *os.Root, display, rel st
 		// directory non-traversable. Routing the chmod through safefs.Lchmod (variable
 		// mode) both bounds the call and structurally avoids the G302 finding.
 		if _, err := safefs.Run(ctx, "chmod", path, timeout, func() (struct{}, error) {
-			return struct{}{}, rootChmod(root, rel, 0o750)
+			return struct{}{}, rootChmod(root, rel, 0o750, true)
 		}); err != nil {
 			logger.Debug("chmod failed on %s: %v", path, err)
 			entryFailed = true
@@ -327,7 +331,7 @@ func applyOwnershipWalkEntry(ctx context.Context, root *os.Root, display, rel st
 	// is never chmod-ed here.
 	if d != nil && d.Type().IsRegular() && storage.IsBackupSetFile(d.Name()) {
 		if _, err := safefs.Run(ctx, "chmod", path, timeout, func() (struct{}, error) {
-			return struct{}{}, rootChmod(root, rel, backup.SharedArtifactFilePerm)
+			return struct{}{}, rootChmod(root, rel, backup.SharedArtifactFilePerm, false)
 		}); err != nil {
 			logger.Debug("chmod failed on %s: %v", path, err)
 			entryFailed = true

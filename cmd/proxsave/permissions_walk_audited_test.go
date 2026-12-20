@@ -39,11 +39,11 @@ func failChmodOf(t *testing.T, path string) {
 	t.Helper()
 	prev := rootChmod
 	t.Cleanup(func() { rootChmod = prev })
-	rootChmod = func(root *os.Root, rel string, mode os.FileMode) error {
+	rootChmod = func(root *os.Root, rel string, mode os.FileMode, wantDir bool) error {
 		if filepath.Base(rel) == filepath.Base(path) {
 			return &os.PathError{Op: "chmod", Path: rel, Err: syscall.EACCES}
 		}
-		return prev(root, rel, mode)
+		return prev(root, rel, mode, wantDir)
 	}
 }
 
