@@ -65,10 +65,22 @@ func TestSecondaryCopyFileLeafOpenTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	park := make(chan struct{})
+	finished := make(chan struct{})
 	prev := secondaryOpenSource
-	t.Cleanup(func() { close(park); secondaryOpenSource = prev })
+	// Release the abandoned worker and wait for it before restoring the seam, so its
+	// read of the seam happens before the restore.
+	t.Cleanup(func() {
+		close(park)
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Error("timed out waiting for the abandoned open worker")
+		}
+		secondaryOpenSource = prev
+	})
 	secondaryOpenSource = func(string, int, os.FileMode) (*os.File, error) {
 		<-park
+		close(finished)
 		return nil, errors.New("released")
 	}
 
