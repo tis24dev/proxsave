@@ -140,7 +140,8 @@ func NewWebhookNotifier(webhookConfig *config.WebhookConfig, logger *logging.Log
 	}
 
 	client := &http.Client{
-		Timeout: time.Duration(timeout) * time.Second,
+		Timeout:       time.Duration(timeout) * time.Second,
+		CheckRedirect: guardNotifyRedirect,
 	}
 	logger.Debug("HTTP client created with %ds timeout", timeout)
 
@@ -337,8 +338,9 @@ func (w *WebhookNotifier) sendToEndpoint(ctx context.Context, endpoint config.We
 
 		parsedURL, parseErr := url.Parse(endpoint.URL)
 		if parseErr != nil {
-			lastErr = fmt.Errorf("invalid webhook URL: %w", parseErr)
-			w.logger.Warning("Invalid URL for endpoint %s: %v", endpoint.Name, parseErr)
+			redactedParse := redactTransportError(parseErr, endpoint.URL)
+			lastErr = fmt.Errorf("invalid webhook URL: %s", redactedParse)
+			w.logger.Warning("Invalid URL for endpoint %s: %s", endpoint.Name, redactedParse)
 			break
 		}
 		if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
@@ -434,8 +436,9 @@ func (w *WebhookNotifier) sendToEndpoint(ctx context.Context, endpoint config.We
 				return ctxErr
 			}
 			// The endpoint URL (often itself the secret, e.g. Discord/Slack) is
-			// carried verbatim by *url.Error; redact it before wrap/log.
-			redacted := logging.RedactSecrets(err.Error(), endpoint.URL)
+			// carried by *url.Error, re-serialized or as a redirect hop: drop it, then
+			// mask the configured text out of what remains.
+			redacted := redactTransportError(err, endpoint.URL)
 			lastErr = fmt.Errorf("request failed: %s", redacted)
 			w.logger.Warning("⚠️ Request failed after %dms (attempt %d/%d): %s",
 				requestDuration.Milliseconds(), attempt+1, maxRetries+1, redacted)

@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -50,6 +51,7 @@ func registerNotificationSecrets(logger *logging.Logger, cfg *config.Config) {
 	if cfg.WebhookEnabled {
 		for _, ep := range cfg.BuildWebhookConfig().Endpoints {
 			logger.RegisterSecret(ep.URL)
+			registerURLComponentSecrets(logger, ep.URL)
 			logger.RegisterSecret(ep.Auth.Token)
 			logger.RegisterSecret(ep.Auth.Secret)
 			logger.RegisterSecret(ep.Auth.Pass)
@@ -61,6 +63,29 @@ func registerNotificationSecrets(logger *logging.Logger, cfg *config.Config) {
 					logger.RegisterSecret(word)
 				}
 			}
+		}
+	}
+}
+
+// registerURLComponentSecrets registers the parts of a webhook URL that can be the
+// credential, each as a whole value: the path, every query value and the user info. The
+// whole URL alone only matches the text as configured, not as an error re-serializes it.
+func registerURLComponentSecrets(logger *logging.Logger, rawURL string) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	if u.User != nil {
+		logger.RegisterSecret(u.User.Username())
+		if password, ok := u.User.Password(); ok {
+			logger.RegisterSecret(password)
+		}
+	}
+	logger.RegisterSecret(u.Path)
+	logger.RegisterSecret(u.EscapedPath())
+	for _, values := range u.Query() {
+		for _, v := range values {
+			logger.RegisterSecret(v)
 		}
 	}
 }

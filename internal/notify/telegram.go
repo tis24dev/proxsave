@@ -622,7 +622,7 @@ func (t *TelegramNotifier) sendToTelegram(ctx context.Context, botToken, chatID,
 	if err != nil {
 		// The bot token is embedded in the URL path, which a *url.Error carries
 		// verbatim; redact it before the error is wrapped/logged/propagated.
-		return fmt.Errorf("api request failed: %s", logging.RedactSecrets(err.Error(), botToken))
+		return fmt.Errorf("api request failed: %s", redactTransportError(err, botToken))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

@@ -37,3 +37,30 @@ func TestRegisterNotificationSecretsCoversCustomHeaderValues(t *testing.T) {
 		}
 	}
 }
+
+// The credential of a chat webhook is often a path segment, a query value or the user
+// info of its URL: each is registered whole, so no log line shows it however the URL is
+// written in an error.
+func TestRegisterNotificationSecretsCoversURLComponents(t *testing.T) {
+	envPath := filepath.Join(t.TempDir(), "backup.env")
+	content := "WEBHOOK_ENABLED=true\nWEBHOOK_ENDPOINTS=ops\n" +
+		"WEBHOOK_OPS_URL=https://someuser:UrlPassw0rd99@hooks.example.invalid/api/webhooks/123/PathTokenSegment987?token=QueryValue12345\n"
+	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfigWithBaseDir(envPath, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	logger := logging.New(types.LogLevelInfo, false)
+	logger.SetOutput(&out)
+	registerNotificationSecrets(logger, cfg)
+	logger.Info("a %s b %s c %s d %s", "/api/webhooks/123/PathTokenSegment987", "QueryValue12345", "UrlPassw0rd99", "someuser")
+	got := out.String()
+	for _, leak := range []string{"PathTokenSegment987", "QueryValue12345", "UrlPassw0rd99", "someuser"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("%q leaked: %s", leak, got)
+		}
+	}
+}
