@@ -45,7 +45,7 @@ func parityFixture(t *testing.T, root string) {
 	t.Helper()
 	old := time.Date(2001, 2, 3, 4, 5, 6, 700, time.UTC)
 	older := time.Date(1999, 12, 31, 23, 59, 58, 0, time.UTC)
-	mk := func(rel string, mode os.FileMode) string {
+	mk := func(rel string) string {
 		p := filepath.Join(root, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
@@ -53,7 +53,7 @@ func parityFixture(t *testing.T, root string) {
 		return p
 	}
 	write := func(rel, content string, mode os.FileMode, at, mt time.Time) {
-		p := mk(rel, 0)
+		p := mk(rel)
 		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +81,7 @@ func parityFixture(t *testing.T, root string) {
 	write("big.bin", string(make([]byte, 300000)), 0o644, old, old)
 	for rel, mode := range map[string]os.FileMode{
 		"sub":              0o700,
-		"sub/deep":         0o2755,
+		"sub/deep":         os.ModeSetgid | 0o755,
 		"sticky.d":         os.ModeSticky | 0o777,
 		"emptydir":         0o750,
 		"emptydir/nested/": 0o755,
@@ -103,7 +103,7 @@ func parityFixture(t *testing.T, root string) {
 		"loop.lnk":       "loop.lnk",
 		"sub/escape.lnk": "../../../../../../../etc/passwd",
 	} {
-		if err := os.Symlink(target, mk(link, 0)); err != nil {
+		if err := os.Symlink(target, mk(link)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -112,7 +112,6 @@ func parityFixture(t *testing.T, root string) {
 func parityDump(t *testing.T, root string) []parityEntry {
 	t.Helper()
 	var out []parityEntry
-	var files []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -136,7 +135,6 @@ func parityDump(t *testing.T, root string) []parityEntry {
 			e.Type = "file"
 			e.MtimeN = info.ModTime().UnixNano()
 			e.AtimeN = time.Unix(st.Atim.Sec, st.Atim.Nsec).UnixNano()
-			files = append(files, rel)
 		}
 		out = append(out, e)
 		return nil
@@ -157,7 +155,6 @@ func parityDump(t *testing.T, root string) []parityEntry {
 		sum := sha256.Sum256(b)
 		out[i].SHA = hex.EncodeToString(sum[:])
 	}
-	_ = files
 	return out
 }
 

@@ -239,7 +239,7 @@
  {
   "path": "tree/sub/deep",
   "type": "dir",
-  "mode": "drwxr-xr-x",
+  "mode": "dgrwxr-xr-x",
   "owner": "self",
   "size": 0
  },

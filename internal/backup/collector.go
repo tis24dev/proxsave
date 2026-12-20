@@ -1075,20 +1075,16 @@ func (c *Collector) copyRegularFile(src, dest, description string, info os.FileI
 	return nil
 }
 
-// copyRegularFileContents copies src into dest. When the copy fails after dest was
-// opened, it removes dest: a copy cut short left the file behind truncated (or empty,
-// when the failure came first), and the archive stored it as if it were the real one. A failure on the dest side comes
-// back as a stagingWriteError, so the caller can tell a full working directory from an
-// unreadable source.
-//
-// A symlink, FIFO or socket at dest (left by an earlier copy) is removed first, a directory
-// or a device is left for the open to refuse or write, and dest is opened without following a final symlink: the copy
-// never writes through an existing leaf. info's owner, mode and times are applied to the
-// open file before it is closed.
+// copyRegularFileContents copies src into dest and applies info's owner, mode and times
+// to the open file before closing it. A symlink, FIFO or socket at dest is removed first
+// and dest is opened with O_NOFOLLOW, so nothing is written through an existing leaf.
+// A failed copy removes dest (it would be archived as the real file, truncated), and a
+// failure on the dest side comes back as a stagingWriteError, so the caller can tell a
+// full working directory from an unreadable source.
 func (c *Collector) copyRegularFileContents(srcFile io.Reader, src, dest string, info os.FileInfo) (int64, error) {
 	if leaf, err := os.Lstat(dest); err == nil && leaf.Mode()&(os.ModeSymlink|os.ModeNamedPipe|os.ModeSocket) != 0 {
 		if err := os.Remove(dest); err != nil {
-			return 0, fmt.Errorf("file replacement failed - path: %s: %w", dest, err)
+			return 0, &stagingWriteError{fmt.Errorf("file replacement failed - path: %s: %w", dest, err)}
 		}
 	}
 	destFile, err := osOpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)

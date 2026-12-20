@@ -126,8 +126,15 @@ func TestSafeCopyFileReplacesNonRegularStagedLeaves(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = l.Close() })
 	for _, dest := range []string{fifo, sock} {
-		if err := e.c.safeCopyFile(context.Background(), payload, dest, "payload"); err != nil {
-			t.Fatalf("%s: %v", dest, err)
+		done := make(chan error, 1)
+		go func() { done <- e.c.safeCopyFile(context.Background(), payload, dest, "payload") }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s: %v", dest, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the copy blocked", dest)
 		}
 		fi, err := os.Lstat(dest)
 		if err != nil || !fi.Mode().IsRegular() {
@@ -286,4 +293,34 @@ func TestSafeCopyFileOpenRefusesALeafSwappedToASymlink(t *testing.T) {
 		t.Fatal("the copy followed the leaf")
 	}
 	e.hostFileUnchanged(t, victim, "HOST-ORIGINAL\n", 0o644)
+}
+
+// A failed removal of the leaf is a failure of the staging side.
+func TestSafeCopyFileLeafRemovalFailureIsAStagingWriteError(t *testing.T) {
+	e := newNofollowEnv(t)
+	payload := filepath.Join(e.src, "payload")
+	e.write(t, payload, "DATA\n", 0o644)
+	locked := filepath.Join(e.staging, "locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(locked, "leaf")
+	if err := os.Symlink(payload, dest); err != nil {
+		t.Fatal(err)
+	}
+	// The copy gives the staged directory its source directory's mode: make both read-only.
+	if err := os.Chmod(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.src, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755); _ = os.Chmod(e.src, 0o755) })
+	if os.Geteuid() == 0 {
+		t.Skip("root removes the leaf anyway")
+	}
+	err := e.c.safeCopyFile(context.Background(), payload, dest, "payload")
+	if err == nil || !isStagingWriteError(err) {
+		t.Fatalf("want a staging write error, got %v", err)
+	}
 }
