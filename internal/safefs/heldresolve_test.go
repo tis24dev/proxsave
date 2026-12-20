@@ -1,10 +1,13 @@
 package safefs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -288,5 +291,128 @@ func TestResolveHeldDirLinkLimit(t *testing.T) {
 	first, _ = linkChain(t, 41)
 	if _, err := ResolveHeldDir(first); err == nil || err.Error() != "EvalSymlinks: too many links" {
 		t.Fatalf("41 links: err = %v, want the link loop cause", err)
+	}
+}
+
+// fakeStatfs answers fstatfs for the directories under base as the filesystem with the given
+// magic number, and for every other directory as ext4. The devices stay the real ones.
+func fakeStatfs(t *testing.T, base string, magic int64, fail error) {
+	t.Helper()
+	prev := heldFstatfs
+	heldFstatfs = func(fd int, st *syscall.Statfs_t) error {
+		p, err := os.Readlink(ProcFdPath(uintptr(fd)))
+		if err == nil && (p == base || strings.HasPrefix(p, base+"/")) {
+			if fail != nil {
+				return fail
+			}
+			reflect.ValueOf(st).Elem().FieldByName("Type").SetInt(magic)
+			return nil
+		}
+		reflect.ValueOf(st).Elem().FieldByName("Type").SetInt(0xEF53)
+		return nil
+	}
+	t.Cleanup(func() { heldFstatfs = prev })
+}
+
+// The share decision end to end with the real device numbers and the magic number of each
+// network filesystem: a link on the share that leads to another device (/proc) leaves it,
+// one that stays on the device does not, and a local filesystem is never a share.
+func TestResolveHeldDirShareDecisionWithRealMagicAndDevices(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		magic int64
+		out   bool
+	}{
+		{"NFS", 0x6969, true},
+		{"CIFS", 0xFF534D42, true},
+		{"SMB2", 0xFE534D42, true},
+		{"Ceph", 0x00C36400, true},
+		{"FUSE", 0x65735546, true},
+		{"9p", 0x01021997, true},
+		{"ext4", 0xEF53, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			fakeStatfs(t, base, tc.magic, nil)
+			if err := os.Symlink("/proc", filepath.Join(base, "away")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(base, "real"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "stay")); err != nil {
+				t.Fatal(err)
+			}
+			h, err := ResolveHeldDir(filepath.Join(base, "away"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.LeavesShare != tc.out {
+				t.Errorf("link to /proc: LeavesShare = %v, want %v", h.LeavesShare, tc.out)
+			}
+			h.Close()
+			h, err = ResolveHeldDir(filepath.Join(base, "stay"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.LeavesShare {
+				t.Error("a link that stays on the device was flagged")
+			}
+			h.Close()
+		})
+	}
+}
+
+// An fstatfs that fails is a failed resolution, never "not a share".
+func TestResolveHeldDirFailedFstatfsFailsTheResolution(t *testing.T) {
+	base := t.TempDir()
+	fakeStatfs(t, base, 0, syscall.EIO)
+	if err := os.Symlink("/proc", filepath.Join(base, "away")); err != nil {
+		t.Fatal(err)
+	}
+	h, err := ResolveHeldDir(filepath.Join(base, "away"))
+	if err == nil {
+		h.Close()
+		t.Fatal("the resolution went on after a failed fstatfs")
+	}
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("err = %v, want the fstatfs cause", err)
+	}
+}
+
+func openFdCount(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(entries)
+}
+
+// A resolution closes every descriptor it opened on the way, links and descents included:
+// after the result is closed the process holds as many as before.
+func TestResolveHeldDirLeavesNoDescriptorBehind(t *testing.T) {
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "a"), filepath.Join(base, "l1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("l1/b", filepath.Join(base, "l2")); err != nil {
+		t.Fatal(err)
+	}
+	before := openFdCount(t)
+	for _, p := range []string{filepath.Join(base, "a", "b"), filepath.Join(base, "l2")} {
+		for i := 0; i < 5; i++ {
+			h, err := ResolveHeldDir(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Close()
+		}
+	}
+	if after := openFdCount(t); after != before {
+		t.Fatalf("%d descriptors open after the resolutions, %d before", after, before)
 	}
 }

@@ -308,3 +308,66 @@ func TestCloudLocalFormHungRenameEndsWithTheUploadLimit(t *testing.T) {
 		t.Fatal("the upload hung on the rename")
 	}
 }
+
+// Every upload, and every attempt of one, takes a new random temp name.
+func TestCloudLocalFormEveryUploadTakesANewTempName(t *testing.T) {
+	cs, _, archive, root := newLocalFormStore(t, "", false)
+	var names []string
+	cs.execCommand = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "copyto" {
+			names = append(names, filepath.Base(args[len(args)-1]))
+			return nil, os.WriteFile(args[len(args)-1], []byte("x"), 0o644)
+		}
+		return nil, nil
+	}
+	for i := 0; i < 3; i++ {
+		if err := cs.UploadToRemotePath(context.Background(), archive, filepath.Join(root, filepath.Base(archive)), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]bool{}
+	for _, n := range names {
+		if !uploadTempName.MatchString(n) || seen[n] {
+			t.Fatalf("temp names %q: want three distinct .tmp-<16 hex>", names)
+		}
+		seen[n] = true
+	}
+}
+
+// Only an absolute destination under the local directory goes through a temp; anything else
+// is handed to rclone as it came, with no extra flag.
+func TestCloudLocalFormRelativeDestinationIsNotRewritten(t *testing.T) {
+	cs, _, archive, _ := newLocalFormStore(t, "", false)
+	var got []string
+	cs.execCommand = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		got = append([]string(nil), args...)
+		return nil, nil
+	}
+	if err := cs.rcloneCopy(context.Background(), archive, "relative/dir/a.tar"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(got); n == 0 || got[n-1] != "relative/dir/a.tar" || lastFlagValue(got, "--retries") != "" {
+		t.Fatalf("argv = %q, want the destination untouched and no retry flag", got)
+	}
+}
+
+// A cancelled run still removes the temp it made: the removal does not run on the dead
+// context.
+func TestCloudLocalFormTempIsRemovedAfterTheRunWasCancelled(t *testing.T) {
+	cs, _, archive, root := newLocalFormStore(t, "", false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs.execCommand = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] != "copyto" {
+			return nil, nil
+		}
+		_ = os.WriteFile(args[len(args)-1], []byte("partial"), 0o644)
+		cancel()
+		return nil, errors.New("signal: killed")
+	}
+	err := cs.UploadToRemotePath(ctx, archive, filepath.Join(root, filepath.Base(archive)), false)
+	if err == nil {
+		t.Fatal("a cancelled upload must fail")
+	}
+	requireNoTempIn(t, root)
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/tis24dev/proxsave/internal/cli"
@@ -240,5 +241,61 @@ func TestInitializeRunLogFileDanglingDaemonLinkReadsFileExists(t *testing.T) {
 	want := "Failed to create log directory " + daemon + ": mkdir " + daemon + ": file exists"
 	if logFile != "" || !strings.Contains(warnings, want) {
 		t.Fatalf("log %q, warnings %q, want %q", logFile, warnings, want)
+	}
+}
+
+// openDescriptorsOf lists the descriptors of this process that hold dir.
+func openDescriptorsOf(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if target, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil && target == dir {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// A refused daemon directory is not left open: the refusal closes the held descriptor.
+func TestEnsureRunLogDirRefusalClosesTheHeldDirectory(t *testing.T) {
+	logPath := t.TempDir()
+	outside := t.TempDir()
+	stubShare(t, logPath)
+	if err := os.Symlink(outside, filepath.Join(logPath, "daemon")); err != nil {
+		t.Fatal(err)
+	}
+	rt := &appRuntime{ctx: context.Background(), cfg: &config.Config{LogPath: logPath}}
+	held, err := ensureRunLogDir(rt, filepath.Join(logPath, "daemon"))
+	if err == nil || held != nil {
+		t.Fatalf("held %v, err %v, want the refusal", held, err)
+	}
+	if fds := openDescriptorsOf(t, outside); len(fds) != 0 {
+		t.Fatalf("the refused directory is still open on descriptors %v", fds)
+	}
+}
+
+// A daemon directory that did not exist is made with the mode the folder creation always
+// used (0755 under the umask).
+func TestEnsureRunLogDirCreatesTheDaemonDirWithTheDefaultMode(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "log")
+	rt := &appRuntime{ctx: context.Background(), cfg: &config.Config{LogPath: logPath}}
+	daemon := filepath.Join(logPath, "daemon")
+	umask := syscall.Umask(0)
+	syscall.Umask(umask)
+	held, err := ensureRunLogDir(rt, daemon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	fi, err := os.Stat(daemon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := os.FileMode(defaultDirPerm) &^ os.FileMode(umask); fi.Mode().Perm() != want {
+		t.Fatalf("daemon dir mode = %v, want %v", fi.Mode().Perm(), want)
 	}
 }

@@ -43,7 +43,7 @@ func leavesShare(sharedDevs []uint64, final uint64) bool {
 var (
 	dirIsShared = func(fd int) (bool, error) {
 		var st syscall.Statfs_t
-		if err := syscall.Fstatfs(fd, &st); err != nil {
+		if err := heldFstatfs(fd, &st); err != nil {
 			return false, err
 		}
 		return IsSharedFsMagic(int64(st.Type)), nil
@@ -56,6 +56,10 @@ var (
 		return uint64(st.Dev), nil
 	}
 )
+
+// heldFstatfs is the fstatfs behind dirIsShared; a seam so a test can answer with the magic
+// number of a network filesystem.
+var heldFstatfs = syscall.Fstatfs
 
 // heldOpenat is a seam for the tests that record how each component is opened.
 var heldOpenat = syscall.Openat

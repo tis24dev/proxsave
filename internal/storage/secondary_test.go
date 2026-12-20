@@ -1217,7 +1217,7 @@ func TestSecondaryCopyFileAbandonedWorkersReadNoClearedVariable(t *testing.T) {
 			defer cancel()
 			prev := secondaryWorkerHook
 			var once sync.Once
-			secondaryWorkerHook = func(got string) {
+			secondaryWorkerHook = func(got string, _ *os.File) {
 				if got != op {
 					return
 				}
@@ -1235,6 +1235,54 @@ func TestSecondaryCopyFileAbandonedWorkersReadNoClearedVariable(t *testing.T) {
 			}
 			_ = s.copyFile(ctx, src, filepath.Join(s.config.SecondaryPath, filepath.Base(src)), nil)
 			time.Sleep(300 * time.Millisecond) // let the late worker finish inside the test
+		})
+	}
+}
+
+// A worker that outlives its time limit still owns the temp descriptor: the caller must not
+// close it. The seam wakes up after the limit and finds the file still open, whichever of the
+// two workers (mode, times) was the one abandoned.
+func TestSecondaryCopyFileKeepsTheTempOpenForAWorkerPastItsLimit(t *testing.T) {
+	for _, op := range []string{"chmod", "chtimes"} {
+		t.Run(op, func(t *testing.T) {
+			var mu sync.Mutex
+			var openAfter error
+			woke := make(chan struct{})
+			prev := secondaryWorkerHook
+			secondaryWorkerHook = func(got string, f *os.File) {
+				if got != op {
+					return
+				}
+				time.Sleep(1500 * time.Millisecond) // FS_IO_TIMEOUT is 1s
+				_, err := f.Stat()
+				mu.Lock()
+				openAfter = err
+				mu.Unlock()
+				close(woke)
+			}
+			t.Cleanup(func() { secondaryWorkerHook = prev })
+
+			s := newSecondaryStorageForTest(t, &config.Config{SecondaryEnabled: true, SecondaryPath: t.TempDir(), FsIoTimeoutSeconds: 1})
+			src := filepath.Join(t.TempDir(), "node-backup-20240102-030405.tar.zst")
+			if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = s.copyFile(context.Background(), src, filepath.Join(s.config.SecondaryPath, filepath.Base(src)), nil)
+			select {
+			case <-woke:
+				t.Fatal("copyFile waited for the worker past its limit")
+			default:
+			}
+			select {
+			case <-woke:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the worker never woke up")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if openAfter != nil {
+				t.Fatalf("the abandoned worker found its descriptor closed: %v", openAfter)
+			}
 		})
 	}
 }

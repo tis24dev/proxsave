@@ -329,7 +329,7 @@ var secondaryFchmod = func(f *os.File, mode os.FileMode) error { return f.Chmod(
 // secondaryWorkerHook runs first in the bounded workers that touch the temp descriptor
 // ("chmod", "chtimes", "close"); a seam so a test can make a worker run late, after the
 // caller gave up on it.
-var secondaryWorkerHook = func(op string) {}
+var secondaryWorkerHook = func(op string, f *os.File) {}
 
 // secondaryOpenSource opens the source of a copy: no symlink is followed and only a
 // regular file is accepted. A seam so a test can make the open hang like a dead mount.
@@ -406,7 +406,7 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	defer func() {
 		if tempFile != nil {
 			if _, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
-				secondaryWorkerHook("close")
+				secondaryWorkerHook("close", tf)
 				return struct{}{}, tf.Close()
 			}); closeErr != nil && err == nil {
 				err = fmt.Errorf("failed to close temporary file %s: %w", tempName, closeErr)
@@ -449,7 +449,7 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 		s.logger.Debug("Secondary storage: mode of %s not mirrored (%s has no Unix permissions)", filepath.Base(dest), s.fsInfo.Type)
 	} else {
 		_, modeErr = safefs.Run(ctx, "chmod", tempName, to, func() (struct{}, error) {
-			secondaryWorkerHook("chmod")
+			secondaryWorkerHook("chmod", tf)
 			return struct{}{}, secondaryFchmod(tf, sourceInfo.Mode())
 		})
 		if modeErr != nil {
@@ -457,7 +457,7 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 		}
 	}
 	_, timesErr := safefs.Run(ctx, "secondary-chtimes", tempName, to, func() (struct{}, error) {
-		secondaryWorkerHook("chtimes")
+		secondaryWorkerHook("chtimes", tf)
 		return struct{}{}, safefs.ChtimesHeld(tf, tempName, sourceInfo.ModTime(), sourceInfo.ModTime())
 	})
 	if timesErr != nil {
@@ -469,7 +469,7 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	abandoned := safefs.IsAbandoned(modeErr) || safefs.IsAbandoned(timesErr)
 	if !abandoned {
 		_, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
-			secondaryWorkerHook("close")
+			secondaryWorkerHook("close", tf)
 			return struct{}{}, tf.Close()
 		})
 		tempFile = nil
