@@ -400,9 +400,9 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 		return fmt.Errorf("failed to create temporary file in %s: %w", destDir, err)
 	}
 	tempName := tempFile.Name()
-	// The workers below read tf, which is never reassigned: tempFile is cleared by the caller
-	// when it abandons a worker, and the worker may still be running.
-	tf := tempFile
+	// The workers below read tf and tfName, which are never reassigned: the caller clears
+	// tempFile and tempName once it abandons a worker, and the worker may still be running.
+	tf, tfName := tempFile, tempName
 	defer func() {
 		if tempFile != nil {
 			if _, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
@@ -458,7 +458,7 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	}
 	_, timesErr := safefs.Run(ctx, "secondary-chtimes", tempName, to, func() (struct{}, error) {
 		secondaryWorkerHook("chtimes", tf)
-		return struct{}{}, safefs.ChtimesHeld(tf, tempName, sourceInfo.ModTime(), sourceInfo.ModTime())
+		return struct{}{}, safefs.ChtimesHeld(tf, tfName, sourceInfo.ModTime(), sourceInfo.ModTime())
 	})
 	if timesErr != nil {
 		s.logger.Debug("Secondary storage: unable to mirror timestamps on %s: %v", tempName, timesErr)

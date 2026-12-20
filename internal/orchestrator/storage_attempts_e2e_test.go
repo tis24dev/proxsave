@@ -116,6 +116,10 @@ func newRealCloud(t *testing.T, cfg *config.Config) func(*logging.Logger) storag
 	}
 }
 
+// skipRcloneFlags drops, in a fake rclone script, the flags that precede the source and the
+// destination of a local-form copyto, leaving them as $1 and $2.
+const skipRcloneFlags = "shift; while [ \"${1#--}\" != \"$1\" ]; do case \"$1\" in --local-no-set-modtime) shift;; *) shift 2;; esac; done; "
+
 const failingCopytoScript = "#!/bin/sh\n" +
 	"case \"$1\" in\n" +
 	"copyto) echo '2026/10/03 10:00:00 ERROR : a: Failed to copy: read-only file system' >&2\n" +
@@ -283,7 +287,7 @@ func TestDispatchLogFileCloudLocalDirectory(t *testing.T) {
 	fakeRcloneOnPath(t, "#!/bin/sh\n"+
 		"echo \"$*\" >> "+record+"\n"+
 		"case \"$1\" in\n"+
-		"copyto) mkdir -p -m 0755 \"$(dirname \"$3\")\" && cp \"$2\" \"$3\" && chmod 0644 \"$3\";;\n"+
+		"copyto) "+skipRcloneFlags+"mkdir -p -m 0755 \"$(dirname \"$2\")\" && cp \"$1\" \"$2\" && chmod 0644 \"$2\";;\n"+
 		"lsl) echo \"        7 2026-10-03 10:00:00.000000000 $(basename \"$2\")\";;\n"+
 		"esac\n")
 	var buf bytes.Buffer
@@ -313,7 +317,7 @@ func TestDispatchLogFileCloudLocalDirectory(t *testing.T) {
 	// The upload goes to a random ".tmp-" name in the destination folder and is renamed.
 	recorded = uploadTempRe.ReplaceAllString(recorded, ".tmp-<rand>")
 	requireExactLines(t, strings.Split(recorded, "\n"),
-		"copyto "+src+" "+filepath.Dir(dest)+"/.tmp-<rand>",
+		"copyto --retries 1 --low-level-retries 1 --local-no-set-modtime "+src+" "+filepath.Dir(dest)+"/.tmp-<rand>",
 		"lsl "+dest,
 	)
 	// The log gets the mode the Secondary log copy creates (0640), not rclone's 0644.
@@ -416,7 +420,7 @@ func TestDispatchLogFileCloudLogPathOutsideKeepsTheProbe(t *testing.T) {
 func TestCloudBlockLocalDirectoryPermissions(t *testing.T) {
 	fakeRcloneOnPath(t, "#!/bin/sh\n"+
 		"case \"$1\" in\n"+
-		"copyto) cp \"$2\" \"$3\" && chmod 0644 \"$3\";;\n"+
+		"copyto) "+skipRcloneFlags+"cp \"$1\" \"$2\" && chmod 0644 \"$2\";;\n"+
 		"lsl) if [ -f \"$2\" ]; then echo \"        7 2026-10-03 10:00:00.000000000 $(basename \"$2\")\"; fi;;\n"+
 		"esac\n")
 	root := filepath.Join(t.TempDir(), "cloud")
@@ -465,12 +469,14 @@ func TestCloudBlockLocalDirectoryNotCreated(t *testing.T) {
 // Step [8], local directory: a log whose mode cannot be set is there anyway:
 // "  Permissions failed: <log>: <cause>" and "⚠ Log copied to cloud, permissions not set".
 func TestDispatchLogFileCloudLocalLogPermissionsFailed(t *testing.T) {
-	// copyto leaves a dangling symlink where the file belongs (the upload is renamed into
-	// place), so the chmod after it fails.
+	// The upload is renamed into place, so the final name is a regular file by the time the
+	// verification lists it. That listing swaps it for a dangling symlink, which is what the
+	// share's writer could do before the permission pass, so the pass fails on it.
 	fakeRcloneOnPath(t, "#!/bin/sh\n"+
 		"case \"$1\" in\n"+
-		"copyto) mkdir -p -m 0755 \"$(dirname \"$3\")\" && ln -s /nonexistent/target \"$3\";;\n"+
-		"lsl) echo \"        7 2026-10-03 10:00:00.000000000 $(basename \"$2\")\";;\n"+
+		"copyto) "+skipRcloneFlags+"mkdir -p -m 0755 \"$(dirname \"$2\")\" && cp \"$1\" \"$2\";;\n"+
+		"lsl) if [ -f \"$2\" ] && [ ! -L \"$2\" ]; then rm -f \"$2\" && ln -s /nonexistent/target \"$2\"; fi\n"+
+		"  echo \"        7 2026-10-03 10:00:00.000000000 $(basename \"$2\")\";;\n"+
 		"esac\n")
 	root := filepath.Join(t.TempDir(), "cloud")
 	var buf bytes.Buffer
@@ -619,7 +625,7 @@ func registerCloudInitFS(o *Orchestrator, info *storage.FilesystemInfo) {
 func TestDispatchLogFileCloudLocalLogModeReusesInitDetection(t *testing.T) {
 	script := "#!/bin/sh\n" +
 		"case \"$1\" in\n" +
-		"copyto) mkdir -p -m 0755 \"$(dirname \"$3\")\" && cp \"$2\" \"$3\" && chmod 0644 \"$3\";;\n" +
+		"copyto) " + skipRcloneFlags + "mkdir -p -m 0755 \"$(dirname \"$2\")\" && cp \"$1\" \"$2\" && chmod 0644 \"$2\";;\n" +
 		"lsl) echo \"        7 2026-10-03 10:00:00.000000000 $(basename \"$2\")\";;\n" +
 		"esac\n"
 	for _, tc := range []struct {
