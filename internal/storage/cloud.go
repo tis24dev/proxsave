@@ -1773,6 +1773,20 @@ func truncateRcloneOutput(out []byte) []byte {
 // name. rclone would also set the time by name, so ProxSave does it through a descriptor.
 var localUploadFlags = []string{"--retries", "1", "--low-level-retries", "1", "--local-no-set-modtime"}
 
+// localUploadFlagsFor adds --metadata=false when flags (RCLONE_FLAGS) turn metadata on:
+// rclone would set mode, owner and time by name. Only then, because the flag does not exist
+// before rclone 1.59.
+func localUploadFlagsFor(flags []string) []string {
+	for _, f := range flags {
+		name, _, _ := strings.Cut(f, "=")
+		short := strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "--") && strings.Contains(name, "M")
+		if name == "--metadata" || short {
+			return append(slices.Clone(localUploadFlags), "--metadata=false")
+		}
+	}
+	return localUploadFlags
+}
+
 // uploadChtimes is the seam over safefs.ChtimesHeld.
 var uploadChtimes = safefs.ChtimesHeld
 
@@ -1792,7 +1806,7 @@ func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile str
 		return err
 	}
 	temp := path.Join(path.Dir(remoteFile), ".tmp-"+hex.EncodeToString(rnd[:]))
-	if err := c.runRcloneCopy(ctx, localFile, temp, remoteFile, localUploadFlags); err != nil {
+	if err := c.runRcloneCopy(ctx, localFile, temp, remoteFile, localUploadFlagsFor(c.config.RcloneFlags)); err != nil {
 		c.removeUploadTemp(ctx, temp)
 		return err
 	}
@@ -1835,18 +1849,20 @@ func (c *CloudStorage) sealUploadTemp(ctx context.Context, localFile, temp strin
 	if err != nil {
 		return err
 	}
-	// A bounded open that was abandoned leaves the descriptor to its finalizer.
-	defer func() { _ = f.Close() }()
 	src, err := safefs.Stat(ctx, localFile, limit)
 	if err != nil {
 		c.logger.Debug("Cloud Storage: upload - the source time of %s is unknown: %v", filepath.Base(localFile), err)
-		return nil
-	}
-	if _, err := safefs.Run(ctx, "chtimes", temp, limit, func() (struct{}, error) {
+	} else if _, err := safefs.Run(ctx, "chtimes", temp, limit, func() (struct{}, error) {
 		return struct{}{}, uploadChtimes(f, temp, src.ModTime(), src.ModTime())
 	}); err != nil {
 		c.logger.Debug("Cloud Storage: upload - unable to set the time of %s: %v", temp, err)
+		if safefs.IsAbandoned(err) {
+			return nil // the worker may still use the descriptor: its finalizer closes it
+		}
 	}
+	_, _ = safefs.Run(ctx, "close", temp, limit, func() (struct{}, error) {
+		return struct{}{}, f.Close()
+	})
 	return nil
 }
 

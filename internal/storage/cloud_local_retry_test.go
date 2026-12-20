@@ -371,3 +371,83 @@ func TestCloudLocalFormTempIsRemovedAfterTheRunWasCancelled(t *testing.T) {
 	}
 	requireNoTempIn(t, root)
 }
+
+// --metadata makes rclone set mode, owner and time by name, through a swapped temp. It is
+// switched off only where RCLONE_FLAGS turns it on: the flag does not exist before rclone 1.59.
+func TestCloudLocalFormSwitchesMetadataOffOnlyWhenAsked(t *testing.T) {
+	for _, tc := range []struct {
+		flags []string
+		want  bool
+	}{
+		{nil, false},
+		{[]string{"--checkers", "4", "--bwlimit", "10M"}, false},
+		{[]string{"--metadata"}, true},
+		{[]string{"--metadata=true", "--checkers", "4"}, true},
+		{[]string{"-M"}, true},
+		{[]string{"-vM"}, true},
+	} {
+		cs, _, archive, root := newLocalFormStore(t, "", false)
+		cs.config.RcloneFlags = tc.flags
+		var got []string
+		cs.execCommand = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if args[0] == "copyto" {
+				got = append([]string(nil), args...)
+				return nil, os.WriteFile(args[len(args)-1], []byte("x"), 0o644)
+			}
+			return nil, nil
+		}
+		if err := cs.UploadToRemotePath(context.Background(), archive, filepath.Join(root, "a.tar"), false); err != nil {
+			t.Fatal(err)
+		}
+		if has := got[len(got)-3] == "--metadata=false"; has != tc.want {
+			t.Errorf("RCLONE_FLAGS %q: --metadata=false last = %v, want %v (argv %q)", tc.flags, has, tc.want, got)
+		}
+	}
+}
+
+// The temp is swapped for a link between its check and the time change: the time goes to
+// the inode that was checked, never to the name.
+func TestCloudLocalFormTimeGoesToTheCheckedInode(t *testing.T) {
+	cs, _, archive, root := newLocalFormStore(t, "", false)
+	victim := newVictim(t)
+	old := uploadChtimes
+	uploadChtimes = func(f *os.File, name string, atime, mtime time.Time) error {
+		if err := os.Remove(name); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(victim, name); err != nil {
+			t.Error(err)
+		}
+		return old(f, name, atime, mtime)
+	}
+	t.Cleanup(func() { uploadChtimes = old })
+	_ = cs.UploadToRemotePath(context.Background(), archive, filepath.Join(root, filepath.Base(archive)), false)
+	requireVictimUntouched(t, victim)
+}
+
+// A worker that outlives the upload's limit still owns the temp descriptor.
+func TestCloudLocalFormKeepsTheTempOpenForAnAbandonedWorker(t *testing.T) {
+	cs, _, archive, root := newLocalFormStore(t, "", false)
+	cs.config.RcloneTimeoutOperation = 60 // 0 would run the worker inline
+	temp := filepath.Join(root, ".tmp-0011223344556677")
+	if err := os.WriteFile(temp, []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	release, woke := make(chan struct{}), make(chan error, 1)
+	old := uploadChtimes
+	uploadChtimes = func(f *os.File, _ string, _, _ time.Time) error {
+		cancel()
+		<-release
+		_, err := f.Stat()
+		woke <- err
+		return err
+	}
+	t.Cleanup(func() { uploadChtimes = old })
+	_ = cs.sealUploadTemp(ctx, archive, temp)
+	close(release)
+	if err := <-woke; err != nil {
+		t.Fatalf("the abandoned worker found its descriptor closed: %v", err)
+	}
+}
