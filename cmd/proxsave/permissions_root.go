@@ -38,6 +38,9 @@ var (
 	}
 )
 
+// heldOpenat is a seam for the tests that record how each component is opened.
+var heldOpenat = syscall.Openat
+
 // errNotADirectory is a configured path that resolves to something that is not a directory.
 var errNotADirectory = errors.New("not a directory")
 
@@ -63,10 +66,11 @@ const (
 	maxPathLinks  = 40
 	heldDirFlags  = oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC
 	heldNameFlags = oPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	heldReadFlags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 )
 
 // resolveHeldDir resolves dir one component at a time from held directory descriptors
-// (openat with O_PATH|O_NOFOLLOW), so no component is looked up by path twice and a
+// (openat, never following a link by itself), so no component is looked up by path twice and a
 // component swapped during the resolution cannot redirect it. A symlink found in a local
 // directory is the operator's own: its target is spliced in and checked the same way (40
 // links at most). A symlink found in a directory on a network or FUSE filesystem is a
@@ -93,7 +97,7 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 	for len(pending) > 0 {
 		name := pending[0]
 		pending = pending[1:]
-		next, err := syscall.Openat(cur, name, heldNameFlags, 0)
+		next, err := openHeldComponent(cur, name)
 		if err != nil {
 			return fail(name, err)
 		}
@@ -161,6 +165,22 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 		}
 	}
 	return held, nil
+}
+
+// openHeldComponent opens name under the held directory cur. A real open for reading goes
+// first because only a lookup that is not O_PATH triggers an automount that has not been
+// mounted yet. A symlink or a file fails that open (ELOOP, ENOTDIR) and a directory the
+// caller may search but not read fails it with EACCES: all three are then opened with
+// O_PATH, which needs no read permission and does not follow a link.
+func openHeldComponent(cur int, name string) (int, error) {
+	fd, err := heldOpenat(cur, name, heldReadFlags, 0)
+	if err == nil {
+		return fd, nil
+	}
+	if !errors.Is(err, syscall.ELOOP) && !errors.Is(err, syscall.ENOTDIR) && !errors.Is(err, syscall.EACCES) {
+		return -1, err
+	}
+	return heldOpenat(cur, name, heldNameFlags, 0)
 }
 
 // splitPathComponents splits a path on "/" without cleaning it: ".." stays where it is,
