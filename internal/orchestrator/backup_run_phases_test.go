@@ -131,10 +131,10 @@ func TestFailedRunCountsTheStoppingErrorBeforeExport(t *testing.T) {
 			want:     want{metricErrors: "0", metricWarnings: "1", metricStatus: "2", notifyErrors: 0, notifyErrorLines: 0},
 		},
 		{
-			name:  "failed run without a log file: nothing re-reads, the count is what notifications show",
+			name:  "failed run without a log file: the logger's own lines are what notifications show",
 			noLog: true,
 			pre:   func(l *logging.Logger) {},
-			want:  want{metricErrors: "1", metricWarnings: "0", metricStatus: "2", notifyErrors: 1, notifyErrorLines: 0},
+			want:  want{metricErrors: "1", metricWarnings: "0", metricStatus: "2", notifyErrors: 1, notifyErrorLines: 1},
 		},
 	}
 
@@ -241,7 +241,13 @@ func TestNonFailedRunMetricsUnchangedByStoppingErrorCount(t *testing.T) {
 				t.Fatal(err)
 			}
 			metricsDir := t.TempDir()
-			o := New(newTestLogger(), false)
+			// The run log is the file the logger opened for the run.
+			runLogger := newTestLogger()
+			if err := runLogger.OpenLogFile(logPath); err != nil {
+				t.Fatalf("OpenLogFile: %v", err)
+			}
+			t.Cleanup(func() { _ = runLogger.CloseLogFile() })
+			o := New(runLogger, false)
 			o.SetConfig(&config.Config{MetricsEnabled: true, MetricsPath: metricsDir})
 			stats := &BackupStats{LogFilePath: logPath, ExitCode: types.ExitSuccess.Int(), StartTime: o.now()}
 			run := &backupRunContext{ctx: context.Background(), stats: stats}

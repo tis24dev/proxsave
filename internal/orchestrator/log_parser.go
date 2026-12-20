@@ -37,11 +37,49 @@ func ParseLogCounts(logPath string, categoryLimit int) (categories []notify.LogC
 	}
 	defer func() { _ = file.Close() }()
 
+	return countLogLines(func(each func(string)) { forEachLogLine(file, each) }, categoryLimit)
+}
+
+// errRunLogNotThisRun means the file at the run log path is not the file the logger opened
+// for this run: it is gone, no longer a plain file, or another file took its name.
+var errRunLogNotThisRun = errors.New("run log is not the file of this run")
+
+// parseRunLogCounts is ParseLogCounts for the log of the run in progress: it counts only
+// when the file read is the very file the logger opened (want), so a missing file, a
+// symlink or another file under the same name never passes for this run's log.
+func parseRunLogCounts(logPath string, want os.FileInfo, categoryLimit int) (categories []notify.LogCategory, errorCount, warningCount, notifyCount int, err error) {
+	if want == nil {
+		return nil, 0, 0, 0, errRunLogNotThisRun
+	}
+	if fi, lerr := os.Lstat(logPath); lerr != nil {
+		return nil, 0, 0, 0, lerr
+	} else if !fi.Mode().IsRegular() {
+		return nil, 0, 0, 0, errRunLogNotThisRun
+	}
+	file, oerr := safefs.OpenFileUnderRoot(logPath, os.O_RDONLY, 0)
+	if oerr != nil {
+		return nil, 0, 0, 0, oerr
+	}
+	defer func() { _ = file.Close() }()
+	got, serr := file.Stat()
+	if serr != nil {
+		return nil, 0, 0, 0, serr
+	}
+	if !os.SameFile(want, got) {
+		return nil, 0, 0, 0, errRunLogNotThisRun
+	}
+	categories, errorCount, warningCount, notifyCount = countLogLines(func(each func(string)) { forEachLogLine(file, each) }, categoryLimit)
+	return categories, errorCount, warningCount, notifyCount, nil
+}
+
+// countLogLines classifies the lines handed over by lines and tallies the counts and the
+// categories; the file parsers and the logger-counter fallback share it.
+func countLogLines(lines func(each func(string)), categoryLimit int) (categories []notify.LogCategory, errorCount, warningCount, notifyCount int) {
 	categoryMap := make(map[string]*notify.LogCategory)
 	errorCount = 0
 	warningCount = 0
 
-	forEachLogLine(file, func(line string) {
+	lines(func(line string) {
 		entryType, message := classifyLogLine(line)
 		if entryType == "" || message == "" {
 			return

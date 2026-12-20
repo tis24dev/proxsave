@@ -330,23 +330,64 @@ func (o *Orchestrator) snapshotPreNotificationIssues(stats *BackupStats) {
 }
 
 func (o *Orchestrator) refreshLogIssuesFromFile(stats *BackupStats, includeCategories bool) {
-	if stats == nil || strings.TrimSpace(stats.LogFilePath) == "" {
+	if stats == nil {
+		return
+	}
+	// Without a logger there is nothing to check the file against: the file decides, as
+	// it always did.
+	if o.logger == nil {
+		if strings.TrimSpace(stats.LogFilePath) == "" {
+			return
+		}
+		categories, errorCount, warningCount, notifyCount := ParseLogCounts(stats.LogFilePath, 0)
+		o.storeLogIssues(stats, includeCategories, categories, errorCount, warningCount, notifyCount)
 		return
 	}
 
 	// No cap: the notifications list every problem; the chat webhooks keep their own
 	// short list (webhook_payloads.go).
-	categories, errorCount, warningCount, notifyCount := ParseLogCounts(stats.LogFilePath, 0)
+	var (
+		categories                            []notify.LogCategory
+		errorCount, warningCount, notifyCount int
+		err                                   error
+		path                                  = strings.TrimSpace(stats.LogFilePath)
+		runInfo                               = o.logger.RunLogFileInfo()
+	)
+	if path == "" {
+		err = errors.New("no run log file")
+	} else {
+		categories, errorCount, warningCount, notifyCount, err = parseRunLogCounts(path, runInfo, 0)
+	}
+	if err != nil {
+		// The file is missing, never opened for this run, or is not the file of this run
+		// (replaced during it): it cannot speak for the run, and reading zeros from it
+		// would exit 0 over printed WARNINGs. The logger's own counters decide.
+		o.logger.Debug("Run log not usable as the file of this run (%v): counts taken from the logger", err)
+		errorCount = int(o.logger.ErrorCount())
+		warningCount = int(o.logger.WarningCount())
+		notifyCount = int(o.logger.NotifyCount())
+		categories, _, _, _ = countLogLines(func(each func(string)) {
+			for _, line := range o.logger.IssueLines() {
+				each(line)
+			}
+		}, 0)
+		o.storeLogIssues(stats, includeCategories, categories, errorCount, warningCount, notifyCount)
+		return
+	}
 	// A file that lost lines (write errors, timeouts, a disabled sink) undercounts: the
 	// exit code and the healthchecks ping then read a clean run. Take the higher of the
 	// file's counts and the logger's own.
-	if o.logger != nil && o.logger.FileIncomplete() {
+	if o.logger.FileIncomplete() {
 		o.logger.Debug("Run log incomplete: counts file errors=%d warnings=%d notify=%d, logger errors=%d warnings=%d notify=%d",
 			errorCount, warningCount, notifyCount, o.logger.ErrorCount(), o.logger.WarningCount(), o.logger.NotifyCount())
 		errorCount = max(errorCount, int(o.logger.ErrorCount()))
 		warningCount = max(warningCount, int(o.logger.WarningCount()))
 		notifyCount = max(notifyCount, int(o.logger.NotifyCount()))
 	}
+	o.storeLogIssues(stats, includeCategories, categories, errorCount, warningCount, notifyCount)
+}
+
+func (o *Orchestrator) storeLogIssues(stats *BackupStats, includeCategories bool, categories []notify.LogCategory, errorCount, warningCount, notifyCount int) {
 	stats.ErrorCount = errorCount
 	stats.WarningCount = warningCount
 	stats.NotifyCount = notifyCount

@@ -66,8 +66,12 @@ type Logger struct {
 	fileWriteGap      int
 	fileWriteGapCause error
 	fileIncomplete    bool
-	warningCount      int64
-	errorCount        int64
+	// runLogInfo is the identity of the file this run's log was opened as. It outlives
+	// the close, so a later read-back can tell this run's file from another file that
+	// took the name. nil while no file was ever opened. Guarded by mu.
+	runLogInfo   os.FileInfo
+	warningCount int64
+	errorCount   int64
 	// notifyCount tracks NOTIFY-ERR lines: notification/communication failures that
 	// display as errors but are warning-weight for the run status (never escalate the
 	// exit code / gauge to error). Kept separate from errorCount so a notify failure
@@ -215,6 +219,7 @@ func (l *Logger) openLogFile(dir *os.File, logPath string) error {
 	}
 
 	l.logFile = file
+	l.runLogInfo = l.statOpenedLocked(file, logPath)
 	l.fileSinkDisabled = false
 	l.fileWriteGap, l.fileWriteGapCause, l.fileIncomplete = 0, nil, false
 	// A fresh mount must start with a clean strike count: OpenLogFile is the only
@@ -222,6 +227,33 @@ func (l *Logger) openLogFile(dir *os.File, logPath string) error {
 	// a single new timeout re-latch the sink and defeat the N-strike protection.
 	l.consecutiveLogTimeouts = 0
 	return nil
+}
+
+// statOpenedLocked takes the identity of a log file just opened, bounded like the open.
+// nil when it cannot be taken: the run then counts from the logger, not from the file.
+func (l *Logger) statOpenedLocked(f *os.File, logPath string) os.FileInfo {
+	if l.ioTimeout <= 0 {
+		fi, err := f.Stat()
+		if err != nil {
+			return nil
+		}
+		return fi
+	}
+	fi, err := safefs.Run(context.Background(), "logstat", logPath, l.ioTimeout, func() (os.FileInfo, error) {
+		return f.Stat()
+	})
+	if err != nil {
+		return nil
+	}
+	return fi
+}
+
+// RunLogFileInfo returns the identity of the file the logger opened as this run's log,
+// or nil when no log file was ever opened. It stays available after CloseLogFile.
+func (l *Logger) RunLogFileInfo() os.FileInfo {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.runLogInfo
 }
 
 // openFileBounded performs the O_SYNC create+open, bounded by l.ioTimeout when set
