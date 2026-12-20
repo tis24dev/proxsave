@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1203,6 +1204,37 @@ func TestSecondaryStorage_Store_ModeSkippedOnFAT(t *testing.T) {
 			if calls == 0 || len(issues) != 1 || issues[0] != StoreIssuePermissionsNotSet || !failed {
 				t.Fatalf("chmod calls %d, issues %v, want permissions not set; log:\n%s", calls, issues, buf.String())
 			}
+		})
+	}
+}
+
+// A worker the caller gave up on (the run was cancelled) must not read what the caller then
+// clears: run with -race, the late worker used to read tempFile after copyFile set it to nil.
+func TestSecondaryCopyFileAbandonedWorkersReadNoClearedVariable(t *testing.T) {
+	for _, op := range []string{"chmod", "chtimes", "close"} {
+		t.Run(op, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			prev := secondaryWorkerHook
+			var once sync.Once
+			secondaryWorkerHook = func(got string) {
+				if got != op {
+					return
+				}
+				once.Do(func() {
+					cancel()
+					time.Sleep(150 * time.Millisecond) // the caller returns and clears its variables meanwhile
+				})
+			}
+			t.Cleanup(func() { secondaryWorkerHook = prev })
+
+			s := newSecondaryStorageForTest(t, &config.Config{SecondaryEnabled: true, SecondaryPath: t.TempDir(), FsIoTimeoutSeconds: 30})
+			src := filepath.Join(t.TempDir(), "node-backup-20240102-030405.tar.zst")
+			if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = s.copyFile(ctx, src, filepath.Join(s.config.SecondaryPath, filepath.Base(src)), nil)
+			time.Sleep(300 * time.Millisecond) // let the late worker finish inside the test
 		})
 	}
 }
