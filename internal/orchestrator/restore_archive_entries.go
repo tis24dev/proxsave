@@ -18,12 +18,12 @@ const restoreTempPattern = ".proxsave-tmp-*"
 
 // extractTarEntry extracts a single TAR entry, preserving all attributes including atime/ctime
 func extractTarEntry(tarReader *tar.Reader, header *tar.Header, destRoot string, logger *logging.Logger) error {
-	return extractTarEntryFrom(tarReader, header, destRoot, logger, "")
+	return extractTarEntryFrom(tarReader, header, destRoot, logger, "", nil)
 }
 
 // extractTarEntryFrom is extractTarEntry for a caller that already resolved the
 // source of a hardlink and checked it: that very path is what gets linked.
-func extractTarEntryFrom(tarReader *tar.Reader, header *tar.Header, destRoot string, logger *logging.Logger, hardlinkSource string) error {
+func extractTarEntryFrom(tarReader *tar.Reader, header *tar.Header, destRoot string, logger *logging.Logger, hardlinkSource string, resolver *parentResolver) error {
 	target, cleanDestRoot, err := sanitizeRestoreEntryTargetWithFS(restoreFS, destRoot, header.Name)
 	if err != nil {
 		return err
@@ -36,7 +36,7 @@ func extractTarEntryFrom(tarReader *tar.Reader, header *tar.Header, destRoot str
 	if !skip {
 		// The guards also hold for the path the entry really reaches when a parent
 		// directory is a symlink the host already has.
-		if guarded := resolvedGuardTarget(target, cleanDestRoot); guarded != target {
+		if guarded := resolvedGuardTarget(resolver, target, cleanDestRoot); guarded != target {
 			skip, err = shouldSkipRestoreEntryTarget(header, guarded, cleanDestRoot, logger)
 			if err != nil {
 				return err
@@ -58,11 +58,11 @@ func extractTarEntryFrom(tarReader *tar.Reader, header *tar.Header, destRoot str
 // resolvedGuardTarget returns target with the symlinks of its parent directories
 // followed, for the guards that only apply to a destination of "/". It returns
 // target itself when nothing moves or the parent cannot be resolved.
-func resolvedGuardTarget(target, cleanDestRoot string) string {
+func resolvedGuardTarget(r *parentResolver, target, cleanDestRoot string) string {
 	if cleanDestRoot != string(os.PathSeparator) {
 		return target
 	}
-	parent, err := resolvePathWithinRootFS(restoreFS, cleanDestRoot, filepath.Dir(target))
+	parent, err := r.parent(cleanDestRoot, cleanDestRoot, filepath.Dir(target))
 	if err != nil {
 		return target
 	}

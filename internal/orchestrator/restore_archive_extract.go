@@ -185,6 +185,7 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 	extractedSet := map[string]bool{}
 	// The symlinks this run created: each is a leaf nothing is written through.
 	links := extractedLinks{}
+	resolver := newParentResolver(opts.destRoot)
 	for {
 		if err := ctx.Err(); err != nil {
 			return stats, extractedSet, err
@@ -256,19 +257,23 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 		// The skip policy also holds for the path the entry really reaches when a
 		// parent directory is a symlink the host already has.
 		if opts.skipFn != nil && !isDedupManifestEntry(header.Name) {
-			if resolved, moved := restoreEntryResolvedName(opts.destRoot, header.Name, false); moved && opts.skipFn(resolved) {
+			if resolved, moved := restoreEntryResolvedName(resolver, opts.destRoot, header.Name, false); moved && opts.skipFn(resolved) {
 				stats.filesSkipped++
 				extractionLog.recordSkipped(header.Name, "skipped by restore policy")
 				continue
 			}
 		}
-		if err := extractTarEntryFrom(tarReader, header, opts.destRoot, opts.logger, hardlinkFrom); err != nil {
+		if err := extractTarEntryFrom(tarReader, header, opts.destRoot, opts.logger, hardlinkFrom, resolver); err != nil {
 			opts.logger.Warning("Failed to extract %s: %v", header.Name, err)
 			stats.filesFailed++
+			if header.Typeflag == tar.TypeSymlink {
+				resolver.reset()
+			}
 			continue
 		}
 
-		links.record(opts.destRoot, header)
+		resolver.wrote(header)
+		links.record(resolver, opts.destRoot, header)
 		stats.filesExtracted++
 		extractedSet[dedupCleanArchivePath(header.Name)] = true
 		extractionLog.recordRestored(header.Name)

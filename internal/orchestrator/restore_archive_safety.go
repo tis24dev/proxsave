@@ -211,24 +211,94 @@ type errCrossedExtractedLink struct{ stored string }
 
 func (e *errCrossedExtractedLink) Error() string { return "crosses " + e.stored }
 
-// landing returns the physical absolute path an entry name is written at, with the
-// symlinks the host or this run already has in its parent directories followed, and
-// in the name itself when followLast is set.
-func restoreEntryLanding(destRoot, name string, followLast bool) (landed, canonicalRoot string, err error) {
+// parentResolver caches where the parent directories of one extraction resolve to,
+// so each directory is walked once and not once per entry. A nil resolver walks
+// every time. It is dropped whenever this run creates a symlink, or writes a
+// non-directory over a name some cached directory sits at or below.
+type parentResolver struct {
+	destRoot      string
+	canonicalRoot string
+	parents       map[string]string // lexical parent directory -> physical one
+	above         map[string]bool   // every proper ancestor of a cached directory
+}
+
+func newParentResolver(destRoot string) *parentResolver {
+	return &parentResolver{destRoot: destRoot, parents: map[string]string{}, above: map[string]bool{}}
+}
+
+func (r *parentResolver) reset() {
+	if r == nil || len(r.parents) == 0 {
+		return
+	}
+	r.parents = map[string]string{}
+	r.above = map[string]bool{}
+}
+
+// wrote tells the cache an entry was just written. A symlink changes where paths
+// resolve; so does a non-directory replacing a name a cached directory lies under.
+func (r *parentResolver) wrote(h *tar.Header) {
+	if r == nil || len(r.parents) == 0 {
+		return
+	}
+	if h.Typeflag == tar.TypeSymlink {
+		r.reset()
+		return
+	}
+	if h.Typeflag == tar.TypeDir || r.canonicalRoot == "" {
+		return
+	}
+	sanitized, err := normalizeRestoreEntryName(h.Name)
+	if err != nil {
+		return
+	}
+	lexical := filepath.Join(r.canonicalRoot, filepath.FromSlash(sanitized))
+	if _, ok := r.parents[lexical]; ok || r.above[lexical] {
+		r.reset()
+	}
+}
+
+func (r *parentResolver) parent(canonicalRoot, destRoot, lexicalParent string) (string, error) {
+	if r != nil {
+		r.canonicalRoot = canonicalRoot
+		if physical, ok := r.parents[lexicalParent]; ok {
+			return physical, nil
+		}
+	}
+	physical, err := resolvePathWithinRootFS(restoreFS, destRoot, lexicalParent)
+	if err != nil {
+		return "", err
+	}
+	if r != nil {
+		r.parents[lexicalParent] = physical
+		for anc := filepath.Dir(lexicalParent); anc != lexicalParent && len(anc) > len(canonicalRoot); anc, lexicalParent = filepath.Dir(anc), anc {
+			r.above[anc] = true
+		}
+	}
+	return physical, nil
+}
+
+// restoreEntryLanding returns the physical absolute path an entry name is written
+// at, with the symlinks the host or this run already has in its parent directories
+// followed, and in the name itself when followLast is set.
+func restoreEntryLanding(r *parentResolver, destRoot, name string, followLast bool) (landed, canonicalRoot string, err error) {
 	sanitized, err := normalizeRestoreEntryName(name)
 	if err != nil {
 		return "", "", err
 	}
-	_, canonicalRoot, err = prepareRootPathsFS(restoreFS, destRoot)
-	if err != nil {
-		return "", "", err
+	if r != nil && r.canonicalRoot != "" {
+		canonicalRoot = r.canonicalRoot
+	} else {
+		_, canonicalRoot, err = prepareRootPathsFS(restoreFS, destRoot)
+		if err != nil {
+			return "", "", err
+		}
 	}
 	lexical := filepath.Join(canonicalRoot, filepath.FromSlash(sanitized))
 	if followLast {
 		landed, err = resolvePathWithinRootFS(restoreFS, destRoot, lexical)
 		return landed, canonicalRoot, err
 	}
-	parent, err := resolvePathWithinRootFS(restoreFS, destRoot, filepath.Dir(lexical))
+	parent, err := r.parent(canonicalRoot, destRoot, filepath.Dir(lexical))
 	if err != nil {
 		return "", "", err
 	}
@@ -281,8 +351,11 @@ func (l extractedLinks) crossed(destRoot, name string, includeSelf bool) string 
 
 // record notes a written entry at the location it landed: a symlink becomes a
 // leaf to protect, anything else written there replaces it.
-func (l extractedLinks) record(destRoot string, h *tar.Header) {
-	landed, _, err := restoreEntryLanding(destRoot, h.Name, false)
+func (l extractedLinks) record(r *parentResolver, destRoot string, h *tar.Header) {
+	if h.Typeflag != tar.TypeSymlink && len(l) == 0 {
+		return
+	}
+	landed, _, err := restoreEntryLanding(r, destRoot, h.Name, false)
 	if err != nil {
 		return
 	}
@@ -318,12 +391,12 @@ func canonicalizeRestoreHeader(header *tar.Header) error {
 // at once the symlinks the host already has are followed: in its parent
 // directories, and in the name itself when followLast is set. moved is false when
 // that is the name it already has, or when it cannot be worked out.
-func restoreEntryResolvedName(destRoot, name string, followLast bool) (resolved string, moved bool) {
+func restoreEntryResolvedName(r *parentResolver, destRoot, name string, followLast bool) (resolved string, moved bool) {
 	sanitized, err := normalizeRestoreEntryName(name)
 	if err != nil {
 		return "", false
 	}
-	landed, canonicalRoot, err := restoreEntryLanding(destRoot, name, followLast)
+	landed, canonicalRoot, err := restoreEntryLanding(r, destRoot, name, followLast)
 	if err != nil {
 		return "", false
 	}
@@ -351,7 +424,7 @@ func resolvedNameAllowed(destRoot, resolved string, categories []Category) bool 
 			if p == "" || strings.ContainsAny(p, "*?[") {
 				continue
 			}
-			rp, ok := restoreEntryResolvedName(destRoot, p, true)
+			rp, ok := restoreEntryResolvedName(nil, destRoot, p, true)
 			if !ok {
 				continue
 			}
@@ -374,7 +447,7 @@ func hardlinkSource(destRoot, link string) (source string, ok bool) {
 	if linkName == "" || filepath.Clean(linkName) == "." || filepath.IsAbs(linkName) {
 		return "", false
 	}
-	landed, _, err := restoreEntryLanding(destRoot, link, true)
+	landed, _, err := restoreEntryLanding(nil, destRoot, link, true)
 	if err != nil {
 		return "", false
 	}
