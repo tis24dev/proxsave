@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/tis24dev/proxsave/internal/logging"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"github.com/tis24dev/proxsave/internal/types"
 )
 
@@ -102,7 +103,12 @@ type incompleteTarget struct {
 
 var osSymlink = os.Symlink
 var osReadlink = os.Readlink
-var osOpen = os.Open
+
+// osOpen opens a copy source that statCopySource saw as a regular file: a swap to a
+// symlink or a FIFO since then fails the open instead of following or blocking on it.
+var osOpen = func(name string) (*os.File, error) {
+	return safefs.OpenRegular(name, os.O_RDONLY, 0)
+}
 var osOpenFile = func(name string, flag int, perm os.FileMode) (io.WriteCloser, error) {
 	return os.OpenFile(name, flag, perm)
 }
@@ -769,8 +775,14 @@ func preservedMode(mode os.FileMode) os.FileMode {
 	return mode & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
 }
 
+// applyMetadata sets owner, mode and times of a staged directory by path, so a
+// directory that is, or sits under, a staged symlink leaving the staging tree is left alone.
 func (c *Collector) applyMetadata(dest string, info os.FileInfo) {
 	if info == nil {
+		return
+	}
+	if link, ok := c.stagedSymlinkAncestor(dest); ok {
+		c.logger.Debug("Skipping metadata of %s: it is under %s, a symlink in the backup", dest, link)
 		return
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
@@ -790,6 +802,35 @@ func (c *Collector) applyMetadata(dest string, info os.FileInfo) {
 		atime := time.Unix(stat.Atim.Sec, stat.Atim.Nsec)
 		mtime := time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
 		if err := os.Chtimes(dest, atime, mtime); err != nil {
+			c.logger.Debug("Failed to set timestamps on %s: %v", dest, err)
+		}
+	}
+}
+
+// applyMetadataHeld sets owner, mode and times through the open descriptor of the file that
+// was written, so nothing a name resolves to later can receive them. The order keeps
+// setuid and setgid: chown clears them, chmod puts them back.
+func (c *Collector) applyMetadataHeld(f *os.File, dest string, info os.FileInfo) {
+	if info == nil {
+		return
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if ok {
+		if err := f.Chown(int(stat.Uid), int(stat.Gid)); err != nil {
+			c.logger.Debug("Failed to chown %s: %v", dest, err)
+		}
+	}
+
+	if err := f.Chmod(preservedMode(info.Mode())); err != nil {
+		c.logger.Debug("Failed to chmod %s: %v", dest, err)
+	}
+
+	if ok {
+		// ProxSave is built and released only for linux/amd64, where these
+		// Timespec fields are int64; 32-bit syscall widths are unsupported.
+		atime := time.Unix(stat.Atim.Sec, stat.Atim.Nsec)
+		mtime := time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
+		if err := safefs.ChtimesHeld(f, dest, atime, mtime); err != nil {
 			c.logger.Debug("Failed to set timestamps on %s: %v", dest, err)
 		}
 	}
@@ -1020,14 +1061,12 @@ func (c *Collector) copyRegularFile(src, dest, description string, info os.FileI
 	}
 	defer closeIntoErr(&err, srcFile, "close source file")
 
-	written, err := copyRegularFileContents(srcFile, src, dest)
+	written, err := c.copyRegularFileContents(srcFile, src, dest, info)
 	if err != nil {
 		c.incFilesFailed()
 		c.NoteStagingWriteError(err)
 		return err
 	}
-
-	c.applyMetadata(dest, info)
 
 	c.incFilesProcessed()
 	c.addBytesCollected(int64(written))
@@ -1041,8 +1080,18 @@ func (c *Collector) copyRegularFile(src, dest, description string, info os.FileI
 // when the failure came first), and the archive stored it as if it were the real one. A failure on the dest side comes
 // back as a stagingWriteError, so the caller can tell a full working directory from an
 // unreadable source.
-func copyRegularFileContents(srcFile io.Reader, src, dest string) (int64, error) {
-	destFile, err := osOpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+//
+// A symlink, FIFO or socket at dest (left by an earlier copy) is removed first, a directory
+// or a device is left for the open to refuse or write, and dest is opened without following a final symlink: the copy
+// never writes through an existing leaf. info's owner, mode and times are applied to the
+// open file before it is closed.
+func (c *Collector) copyRegularFileContents(srcFile io.Reader, src, dest string, info os.FileInfo) (int64, error) {
+	if leaf, err := os.Lstat(dest); err == nil && leaf.Mode()&(os.ModeSymlink|os.ModeNamedPipe|os.ModeSocket) != 0 {
+		if err := os.Remove(dest); err != nil {
+			return 0, fmt.Errorf("file replacement failed - path: %s: %w", dest, err)
+		}
+	}
+	destFile, err := osOpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		// Nothing was created or truncated: whatever sits at dest is not ours to remove.
 		return 0, &stagingWriteError{fmt.Errorf("failed to create %s: %w", dest, err)}
@@ -1050,6 +1099,11 @@ func copyRegularFileContents(srcFile io.Reader, src, dest string) (int64, error)
 
 	dst := &writeErrRecorder{w: destFile}
 	written, err := io.Copy(dst, srcFile)
+	if err == nil {
+		if held, ok := destFile.(*os.File); ok {
+			c.applyMetadataHeld(held, dest, info)
+		}
+	}
 	closeErr := destFile.Close()
 	if err != nil {
 		_ = os.Remove(dest)
