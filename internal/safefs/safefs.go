@@ -40,6 +40,14 @@ func SetOsStatForTest(fn func(string) (os.FileInfo, error)) (restore func()) {
 	return func() { osStat = prev }
 }
 
+// SetOsRenameForTest overrides the os.Rename seam used by Rename and returns a restore
+// func. Test-only (cross-package), like SetOsStatForTest.
+func SetOsRenameForTest(fn func(oldpath, newpath string) error) (restore func()) {
+	prev := osRename
+	osRename = fn
+	return func() { osRename = prev }
+}
+
 // ErrTimeout is a sentinel error used to classify filesystem operations that did not
 // complete within the configured timeout.
 var ErrTimeout = errors.New("filesystem operation timed out")

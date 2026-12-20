@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/tis24dev/proxsave/internal/safefs"
 )
 
 // lastFlagValue is the value of the last occurrence of flag in args, the one rclone
@@ -263,5 +265,46 @@ func TestCloudLocalFormRefusedTimeChangeIsNotAFailure(t *testing.T) {
 	}
 	if got := visibleOf(buf.String()); len(got) != 0 {
 		t.Fatalf("a refused time change printed %q", got)
+	}
+}
+
+// The final rename of a local-form upload has the upload's own time limit
+// (RCLONE_TIMEOUT_OPERATION), not FS_IO_TIMEOUT: renaming a big bundle on an object-store
+// mount can take longer than a metadata call.
+func TestCloudLocalFormRenameIsBoundedByTheUploadLimitNotFsIoTimeout(t *testing.T) {
+	cs, _, archive, root := newLocalFormStore(t, "", false)
+	cs.config.FsIoTimeoutSeconds = 1
+	cs.config.RcloneTimeoutOperation = 60
+	t.Cleanup(safefs.SetOsRenameForTest(func(oldpath, newpath string) error {
+		time.Sleep(1500 * time.Millisecond) // longer than FS_IO_TIMEOUT, far below the upload limit
+		return os.Rename(oldpath, newpath)
+	}))
+	final := filepath.Join(root, filepath.Base(archive))
+	if err := cs.UploadToRemotePath(context.Background(), archive, final, false); err != nil {
+		t.Fatalf("a rename slower than FS_IO_TIMEOUT failed the upload: %v", err)
+	}
+	if _, err := os.Lstat(final); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A rename that never returns ends with the upload's limit.
+func TestCloudLocalFormHungRenameEndsWithTheUploadLimit(t *testing.T) {
+	cs, _, archive, root := newLocalFormStore(t, "", false)
+	cs.config.RcloneTimeoutOperation = 1
+	release := make(chan struct{})
+	t.Cleanup(safefs.SetOsRenameForTest(func(string, string) error { <-release; return errors.New("late") }))
+	t.Cleanup(func() { close(release) })
+	done := make(chan error, 1)
+	go func() {
+		done <- cs.UploadToRemotePath(context.Background(), archive, filepath.Join(root, filepath.Base(archive)), false)
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a hung rename must fail the upload")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the upload hung on the rename")
 	}
 }
