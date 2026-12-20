@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -247,5 +248,96 @@ func TestExtractExportOnly_LinkChainCannotClimbOutOfTheExportRoot(t *testing.T) 
 	}
 	if rpExists(filepath.Join(dir, "l3")) {
 		t.Fatal("link l3 points outside the export root and must not exist")
+	}
+}
+
+// A link is judged when it is created, before the things it crosses exist or while
+// they point elsewhere. Whatever the order, a link left leading outside the stage
+// is removed at the end and fails the strict extraction.
+func rpStageRun(t *testing.T, entries []rpEntry) (stage, fw string, out string, err error) {
+	t.Helper()
+	rpUseRealFS(t)
+	fake := rpRoot(t)
+	stage = filepath.Join(fake, "tmp", "proxsave", "restore-stage-3")
+	fw = filepath.Join(stage, "etc", "pve", "firewall")
+	logger, buf := rpLogger()
+	all := append([]rpEntry{rpDir("./etc/pve/firewall/")}, entries...)
+	archive := rpWriteTar(t, all)
+	_, err = extractSelectiveArchiveStrict(context.Background(), archive, stage, []Category{rpCategory(t, "pve_firewall")}, RestoreModeCustom, logger, true)
+	return stage, fw, buf.String(), err
+}
+
+func TestExtractStaged_LinkRepointedAfterItWasJudgedIsRemoved(t *testing.T) {
+	const fwDir = "./etc/pve/firewall/"
+	orders := map[string][]rpEntry{
+		// The link is created while b does not exist: judged inside. b then points to
+		// the firewall directory itself and the link leaves the stage.
+		"link before b": {
+			rpSym(fwDir+"cluster.fw", "b/../../../../secret"),
+			rpSym(fwDir+"b", "."),
+		},
+		// The reviewer's scenario: judged while b points 3 levels down, then b is re-pointed.
+		"b re-pointed": {
+			rpDir(fwDir + "d1/"), rpDir(fwDir + "d1/d2/"), rpDir(fwDir + "d1/d2/d3/"),
+			rpSym(fwDir+"b", "d1/d2/d3"),
+			rpSym(fwDir+"cluster.fw", "b/../../../../../../secret"),
+			rpSym(fwDir+"b", "."),
+		},
+		// b is in place first: the link is refused at creation.
+		"b before link": {
+			rpSym(fwDir+"b", "."),
+			rpSym(fwDir+"cluster.fw", "b/../../../../secret"),
+		},
+	}
+	for name, entries := range orders {
+		t.Run(name, func(t *testing.T) {
+			_, fw, out, err := rpStageRun(t, entries)
+			if err == nil {
+				t.Fatalf("the strict extraction must fail closed\n%s", out)
+			}
+			if rpExists(filepath.Join(fw, "cluster.fw")) {
+				t.Fatal("a link leading outside the stage was left on disk")
+			}
+			when := "after"
+			if name == "b before link" {
+				when = "before"
+			}
+			if want := "Failed to extract ./etc/pve/firewall/cluster.fw: symlink target escapes root " + when + " creation: ./etc/pve/firewall/cluster.fw -> "; !strings.Contains(out, want) {
+				t.Fatalf("missing the existing refusal line %q in:\n%s", want, out)
+			}
+		})
+	}
+}
+
+func TestExtractStaged_HonestLinksSurviveTheFinalRevalidation(t *testing.T) {
+	const fwDir = "./etc/pve/firewall/"
+	_, fw, out, err := rpStageRun(t, []rpEntry{
+		rpFile(fwDir+"cluster.fw", "x"),
+		rpSym(fwDir+"link", "cluster.fw"),
+		rpSym(fwDir+"up", "../../../etc/pve/firewall/cluster.fw"),
+		rpSym(fwDir+"later", "not-yet/../cluster.fw"),
+	})
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, n := range []string{"link", "up", "later"} {
+		if !rpExists(filepath.Join(fw, n)) {
+			t.Fatalf("honest link %s was removed", n)
+		}
+	}
+}
+
+// At "/" nothing can escape, so nothing is revalidated away.
+func TestExtractToRoot_LinksAreNotRevalidated(t *testing.T) {
+	fs := rpUseChrootFS(t)
+	archive := rpWriteTarInto(t, fs, []rpEntry{
+		rpSym("./etc/a/l", "../../../x"),
+	})
+	logger, _ := rpLogger()
+	if err := extractPlainArchive(context.Background(), archive, "/", logger, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Readlink("/etc/a/l"); err != nil {
+		t.Fatalf("link removed at /: %v", err)
 	}
 }

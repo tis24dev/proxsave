@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/tis24dev/proxsave/internal/backup"
@@ -289,7 +290,44 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 			opts.logger.Debug("Extracted %d files...", stats.filesExtracted)
 		}
 	}
+	revalidateExtractedLinks(opts, links, extractedSet, &stats)
 	return stats, extractedSet, nil
+}
+
+// revalidateExtractedLinks judges again, at the end of an extraction into a stage or
+// export folder, every symlink the run created and still has on disk: it was judged
+// before the things it crosses existed or were re-pointed. One that now leads
+// outside the root is removed and counted as failed, so the strict path fails
+// closed. At "/" nothing can leave the root.
+func revalidateExtractedLinks(opts restoreArchiveOptions, links extractedLinks, extractedSet map[string]bool, stats *restoreExtractionStats) {
+	if len(links) == 0 || filepath.Clean(opts.destRoot) == string(os.PathSeparator) {
+		return
+	}
+	locations := make([]string, 0, len(links))
+	for location := range links {
+		locations = append(locations, location)
+	}
+	slices.Sort(locations)
+	for _, location := range locations {
+		target, err := restoreFS.Readlink(location)
+		if err != nil {
+			continue
+		}
+		_, err = resolvePathRelativeToBaseWithinRootFS(restoreFS, opts.destRoot, filepath.Dir(location), target)
+		if !isPathSecurityError(err) {
+			continue
+		}
+		stored := links[location]
+		if removeErr := restoreFS.Remove(location); removeErr != nil && !os.IsNotExist(removeErr) {
+			opts.logger.Debug("Failed to remove unsafe symlink %s: %v", location, removeErr)
+		}
+		opts.logger.Warning("Failed to extract %s: %v", stored, fmt.Errorf("symlink target escapes root after creation: %s -> %s: %w", stored, target, err))
+		stats.filesFailed++
+		if stats.filesExtracted > 0 {
+			stats.filesExtracted--
+		}
+		delete(extractedSet, dedupCleanArchivePath(stored))
+	}
 }
 
 func isDedupManifestEntry(name string) bool {
