@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -22,7 +23,9 @@ import (
 // followed or opened.
 var (
 	osOpenFile = safefs.OpenRegular
-	fileWrite  = func(w io.Writer, s string) (int, error) { return fmt.Fprint(w, s) }
+	// osOpenFileAt is the open relative to a directory the caller holds (OpenLogFileIn).
+	osOpenFileAt = safefs.OpenRegularAt
+	fileWrite    = func(w io.Writer, s string) (int, error) { return fmt.Fprint(w, s) }
 )
 
 // logWriteTimeoutCap bounds how long a single log-line write may block before the
@@ -183,6 +186,18 @@ func (l *Logger) SetLevel(level types.LogLevel) {
 
 // OpenLogFile opens a log file and starts real-time writing.
 func (l *Logger) OpenLogFile(logPath string) error {
+	return l.openLogFile(nil, logPath)
+}
+
+// OpenLogFileIn is OpenLogFile for a folder the caller already checked and holds open: the
+// file is created relative to dir (by openat), so what happens to the folder's name
+// afterwards cannot redirect it. logPath is the configured path of the file; it is what
+// GetLogFilePath reports.
+func (l *Logger) OpenLogFileIn(dir *os.File, logPath string) error {
+	return l.openLogFile(dir, logPath)
+}
+
+func (l *Logger) openLogFile(dir *os.File, logPath string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// If a log file is already open, close it first.
@@ -194,7 +209,7 @@ func (l *Logger) OpenLogFile(logPath string) error {
 		}
 	}
 
-	file, err := l.openFileBounded(logPath)
+	file, err := l.openFileBounded(dir, logPath)
 	if err != nil {
 		return fmt.Errorf("failed to open log file %s: %w", logPath, err)
 	}
@@ -212,8 +227,11 @@ func (l *Logger) OpenLogFile(logPath string) error {
 // openFileBounded performs the O_SYNC create+open, bounded by l.ioTimeout when set
 // (0 = unbounded, legacy). On timeout safefs returns *TimeoutError and abandons the
 // worker goroutine; the caller falls back to stdout-only. Caller must hold l.mu.
-func (l *Logger) openFileBounded(logPath string) (*os.File, error) {
+func (l *Logger) openFileBounded(dir *os.File, logPath string) (*os.File, error) {
 	open := func() (*os.File, error) {
+		if dir != nil {
+			return osOpenFileAt(dir, filepath.Base(logPath), logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_SYNC, 0600)
+		}
 		// O_SYNC forces immediate writes to disk (real-time, no buffering). No O_EXCL: an
 		// existing regular file is appended to (two commands in one second share a name).
 		return osOpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_SYNC, 0600)

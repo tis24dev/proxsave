@@ -111,25 +111,28 @@ func openRegularAt(dir *os.File, base, path string, flag int, perm os.FileMode) 
 	return os.NewFile(uintptr(fd), path), nil
 }
 
-// MkdirUnderRoot creates the directory name directly under root (an existing directory)
-// when it is not there, and refuses one that leaves root: an entry another host replaced
-// by a symlink to a directory elsewhere. It goes through an *os.Root on root, bounded by
-// timeout like every call here. A name that already is a directory inside root is fine.
-func MkdirUnderRoot(ctx context.Context, root, name string, perm os.FileMode, timeout time.Duration) error {
-	_, err := Run(ctx, "mkdir", filepath.Join(root, name), timeout, func() (struct{}, error) {
+// OpenDirUnderRoot creates the directory name directly under root (an existing directory)
+// when it is not there, and returns it held open. A name that leaves root (an entry another
+// host replaced by a symlink to a directory elsewhere) is refused. It goes through an
+// *os.Root on root, bounded by timeout like every call here. The caller opens files
+// relative to the returned directory (OpenRegularAt) so that the directory that was
+// checked is the directory that is written to, whatever happens to the name afterwards,
+// and closes it.
+func OpenDirUnderRoot(ctx context.Context, root, name string, perm os.FileMode, timeout time.Duration) (*os.File, error) {
+	return Run(ctx, "opendir", filepath.Join(root, name), timeout, func() (*os.File, error) {
 		r, err := os.OpenRoot(root)
 		if err != nil {
-			return struct{}{}, err
+			return nil, err
 		}
 		defer func() { _ = r.Close() }()
 		if err := r.Mkdir(name, perm); err != nil && !errors.Is(err, os.ErrExist) {
-			return struct{}{}, err
+			return nil, err
 		}
 		sub, err := r.OpenRoot(name) // refuses a symlink that leaves root
 		if err != nil {
-			return struct{}{}, err
+			return nil, err
 		}
-		return struct{}{}, sub.Close()
+		defer func() { _ = sub.Close() }()
+		return sub.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	})
-	return err
 }

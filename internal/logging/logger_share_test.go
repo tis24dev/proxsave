@@ -89,3 +89,38 @@ func TestOpenLogFileAppendsToAnExistingRegularFile(t *testing.T) {
 		t.Fatalf("mode %o, want 0600", fi.Mode().Perm())
 	}
 }
+
+// OpenLogFileIn creates the log relative to the held folder, reports the configured path
+// and refuses a planted symlink there too.
+func TestOpenLogFileInUsesTheHeldFolder(t *testing.T) {
+	dirPath := t.TempDir()
+	dir, err := os.Open(dirPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dir.Close() }()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(dirPath, "planted.log")); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := New(types.LogLevelInfo, false)
+	logger.SetIOTimeout(5 * time.Second)
+	if err := logger.OpenLogFileIn(dir, filepath.Join(dirPath, "planted.log")); !errors.Is(err, safefs.ErrNotRegular) {
+		t.Fatalf("planted symlink: err = %v, want ErrNotRegular", err)
+	}
+	want := filepath.Join(dirPath, "run.log")
+	if err := logger.OpenLogFileIn(dir, want); err != nil {
+		t.Fatalf("OpenLogFileIn: %v", err)
+	}
+	t.Cleanup(func() { _ = logger.CloseLogFile() })
+	if got := logger.GetLogFilePath(); got != want {
+		t.Fatalf("GetLogFilePath = %q, want %q", got, want)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatalf("victim changed: %q", b)
+	}
+}

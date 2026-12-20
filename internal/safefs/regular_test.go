@@ -136,31 +136,54 @@ func TestOpenRegularFifoWithAReaderIsStillRefused(t *testing.T) {
 	}
 }
 
-func TestMkdirUnderRoot(t *testing.T) {
+func TestOpenDirUnderRoot(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	if err := MkdirUnderRoot(ctx, root, "daemon", 0o755, time.Second); err != nil {
+	d, err := OpenDirUnderRoot(ctx, root, "daemon", 0o755, time.Second)
+	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if err := MkdirUnderRoot(ctx, root, "daemon", 0o755, time.Second); err != nil {
-		t.Fatalf("existing directory: %v", err)
+	// The held directory is what files are opened in, whatever the name becomes.
+	if err := os.Rename(filepath.Join(root, "daemon"), filepath.Join(root, "moved")); err != nil {
+		t.Fatal(err)
 	}
-
 	out := t.TempDir()
-	if err := os.Symlink(out, filepath.Join(root, "esc")); err != nil {
+	if err := os.Symlink(out, filepath.Join(root, "daemon")); err != nil {
 		t.Fatal(err)
 	}
-	if err := MkdirUnderRoot(ctx, root, "esc", 0o755, time.Second); err == nil {
-		t.Fatal("a symlink leaving the root was accepted")
+	f, err := OpenRegularAt(d, "log", "configured/path", os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("OpenRegularAt: %v", err)
+	}
+	_ = f.Close()
+	_ = d.Close()
+	if f.Name() != "configured/path" {
+		t.Errorf("file named %q", f.Name())
+	}
+	if _, err := os.Stat(filepath.Join(root, "moved", "log")); err != nil {
+		t.Errorf("not created in the held directory: %v", err)
+	}
+	if entries, _ := os.ReadDir(out); len(entries) != 0 {
+		t.Errorf("outside directory got %v", entries)
 	}
 
-	if err := os.Mkdir(filepath.Join(root, "real"), 0o755); err != nil {
+	root2 := t.TempDir()
+	d2, err := OpenDirUnderRoot(ctx, root2, "daemon", 0o755, time.Second)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("real", filepath.Join(root, "inside")); err != nil {
+	_ = d2.Close()
+	if d3, err := OpenDirUnderRoot(ctx, root2, "daemon", 0o755, time.Second); err != nil {
+		t.Fatalf("existing directory: %v", err)
+	} else {
+		_ = d3.Close()
+	}
+
+	if err := os.Symlink(out, filepath.Join(root2, "esc")); err != nil {
 		t.Fatal(err)
 	}
-	if err := MkdirUnderRoot(ctx, root, "inside", 0o755, time.Second); err != nil {
-		t.Fatalf("a symlink that stays inside the root: %v", err)
+	if d4, err := OpenDirUnderRoot(ctx, root2, "esc", 0o755, time.Second); err == nil {
+		_ = d4.Close()
+		t.Fatal("a symlink leaving the root was accepted")
 	}
 }
