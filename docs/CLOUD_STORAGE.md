@@ -281,7 +281,10 @@ enforced with Go context deadlines rather than rclone flags, so ProxSave does no
 `--config`, `--timeout`, or `--contimeout`. `RCLONE_FLAGS`, if set, is appended to
 every one of these commands (see the Configuration Reference).
 When `CLOUD_REMOTE` is a local directory, uploads end with `--retries 1 --low-level-retries 1
---local-no-set-modtime`, which override `RCLONE_FLAGS`: ProxSave retries and sets the file time itself.
+--local-no-set-modtime`, which override `RCLONE_FLAGS`. If `RCLONE_FLAGS` enables metadata
+(`--metadata` or `-M`), ProxSave also appends `--metadata=false`. ProxSave retries itself and sets
+the file time on a best-effort basis: when it cannot, the upload still succeeds with the time rclone
+wrote.
 
 This describes the **backup** path. The restore and decrypt cloud scan builds its
 rclone calls separately: it uses `cat` to read manifests and `copyto --progress` to
