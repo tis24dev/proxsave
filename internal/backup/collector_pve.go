@@ -1669,7 +1669,14 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 		item := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 
-		if c.shouldExclude(item.path) || c.isStagingDirPath(item.path) {
+		if c.shouldExclude(item.path) {
+			continue
+		}
+		staging, err := c.isStagingDirPath(ctx, item.path, ioTimeout)
+		if err != nil {
+			return err
+		}
+		if staging {
 			continue
 		}
 
@@ -1915,16 +1922,20 @@ func matchPattern(name, pattern string) bool {
 
 // isStagingDirPath reports whether path is the staging directory, however it was reached
 // (an alias, a symlinked parent, SYSTEM_ROOT_PREFIX): the two are compared as directories.
-func (c *Collector) isStagingDirPath(path string) bool {
+// The stat is bounded like the rest of the walk; only its timeout is an error.
+func (c *Collector) isStagingDirPath(ctx context.Context, path string, timeout time.Duration) (bool, error) {
 	if c.tempDir == "" {
-		return false
+		return false, nil
 	}
-	info, err := os.Stat(path)
+	info, err := safefs.Stat(ctx, path, timeout)
+	if errors.Is(err, safefs.ErrTimeout) {
+		return false, err
+	}
 	if err != nil {
-		return false
+		return false, nil
 	}
 	c.stagingRoot()
-	return c.stagingInfo != nil && os.SameFile(info, c.stagingInfo)
+	return c.stagingInfo != nil && os.SameFile(info, c.stagingInfo), nil
 }
 
 // copyBackupSample stores src under destDir at its path below readRoot, so two samples

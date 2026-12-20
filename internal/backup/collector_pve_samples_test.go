@@ -2,11 +2,15 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/tis24dev/proxsave/internal/safefs"
 )
 
 type sampleLayout struct {
@@ -249,5 +253,21 @@ func TestPVESamplesNeverDescendIntoTheStagingDirectory(t *testing.T) {
 				t.Fatalf("staged %d samples, want 2", count)
 			}
 		})
+	}
+}
+
+// A storage that hangs on the stat of the staging check ends the analysis with the
+// timeout, like a hanging listing.
+func TestStagingDirCheckIsBounded(t *testing.T) {
+	release := make(chan struct{})
+	restore := safefs.SetOsStatForTest(func(string) (os.FileInfo, error) {
+		<-release
+		return nil, os.ErrNotExist
+	})
+	t.Cleanup(restore)
+	t.Cleanup(func() { close(release) })
+	c := &Collector{tempDir: t.TempDir()}
+	if _, err := c.isStagingDirPath(context.Background(), "/mnt/dead", 50*time.Millisecond); !errors.Is(err, safefs.ErrTimeout) {
+		t.Fatalf("err = %v; want the timeout", err)
 	}
 }
