@@ -65,6 +65,7 @@ func sampleRun(t *testing.T, l sampleLayout, small bool, include string) {
 	cfg.MaxPVEBackupSizeBytes = 100 << 20
 	cfg.PVEBackupIncludePattern = include
 	c := NewCollector(newTestLogger(), cfg, l.staging, "pve", false)
+	fakeFree(t, 1<<50)
 	meta := filepath.Join(l.staging, "meta")
 	if err := os.MkdirAll(meta, 0o755); err != nil {
 		t.Fatal(err)
@@ -199,6 +200,7 @@ func TestPVESamplesUnderSystemRootPrefixKeepTheirPath(t *testing.T) {
 	cfg.BackupSmallPVEBackups = true
 	cfg.MaxPVEBackupSizeBytes = 1 << 20
 	c := NewCollector(newTestLogger(), cfg, staging, "pve", false)
+	fakeFree(t, 1<<50)
 	st := pveStorageEntry{Name: "local", Path: "/var/lib/vz", Type: "dir"}
 	if err := c.collectDetailedPVEBackups(context.Background(), st, filepath.Join(staging, "meta"), 0); err != nil {
 		t.Fatal(err)
@@ -238,6 +240,7 @@ func TestPVESamplesNeverDescendIntoTheStagingDirectory(t *testing.T) {
 				storagePath = "/" + filepath.Base(alias)
 			}
 			c := NewCollector(newTestLogger(), cfg, staging, "pve", false)
+			fakeFree(t, 1<<50)
 			st := pveStorageEntry{Name: "local", Path: storagePath, Type: "dir"}
 			if err := c.collectDetailedPVEBackups(context.Background(), st, filepath.Join(staging, "meta"), 0); err != nil {
 				t.Fatal(err)

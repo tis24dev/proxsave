@@ -34,6 +34,7 @@ func newLimitsRun(t *testing.T, small bool) limitsRun {
 	logger := logging.New(types.LogLevelDebug, false)
 	logger.SetOutput(logs)
 	c := NewCollector(logger, cfg, l.staging, "pve", false)
+	fakeFree(t, 1<<50)
 	meta := filepath.Join(l.staging, "meta")
 	if err := os.MkdirAll(meta, 0o755); err != nil {
 		t.Fatal(err)

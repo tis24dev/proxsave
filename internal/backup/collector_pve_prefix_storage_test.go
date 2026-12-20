@@ -116,6 +116,7 @@ func TestPVEBackupIncludePatternWithTrailingSlashStoragePath(t *testing.T) {
 		logger.SetOutput(&bytes.Buffer{})
 		tempDir := t.TempDir()
 		c := NewCollector(logger, cfg, tempDir, types.ProxmoxVE, false)
+		fakeFree(t, 1<<50)
 		storage := pveStorageEntry{Name: "local", Path: storagePath, Type: "dir"}
 		if err := c.collectDetailedPVEBackups(context.Background(), storage, filepath.Join(tempDir, "meta"), 5*time.Second); err != nil {
 			t.Fatalf("collectDetailedPVEBackups: %v", err)
