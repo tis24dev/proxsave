@@ -31,7 +31,7 @@ func OpenRegular(path string, flag int, perm os.FileMode) (*os.File, error) {
 func OpenRegularVia(open Opener, path string, flag int, perm os.FileMode) (*os.File, error) {
 	f, err := open(path, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
 	if errors.Is(err, syscall.EAGAIN) {
-		f, err = openWaitingForLease(open, path, flag, perm)
+		f, err = openWaitingForLease(open, path, flag)
 	}
 	if err != nil {
 		return nil, refusalCause(err, path, path)
@@ -64,9 +64,9 @@ func OpenRegularVia(open Opener, path string, flag int, perm os.FileMode) (*os.F
 // openWaitingForLease is for a regular file that a non-blocking open refuses because
 // another process holds a conflicting lease (EAGAIN): the open has to wait for the lease
 // to break. The entry is held with O_PATH|O_NOFOLLOW and checked to be a regular file,
-// then that same inode is opened through /proc/self/fd without O_NONBLOCK. Anything else
+// then that same inode is opened again without O_NONBLOCK (reopenHeld). Anything else
 // (a FIFO) never gets a blocking open.
-func openWaitingForLease(open Opener, path string, flag int, perm os.FileMode) (*os.File, error) {
+func openWaitingForLease(open Opener, path string, flag int) (*os.File, error) {
 	held, err := open(path, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -79,27 +79,7 @@ func openWaitingForLease(open Opener, path string, flag int, perm os.FileMode) (
 	if !fi.Mode().IsRegular() {
 		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
 	}
-	f, err := open(ProcFdPath(held.Fd()), flag&^syscall.O_NOFOLLOW, perm)
-	runtime.KeepAlive(held) // held.Fd() is a bare number: held must stay open until the open is done
-	if err != nil {
-		if pe, ok := errors.AsType[*os.PathError](err); ok {
-			err = pe.Err
-		}
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	defer func() { _ = f.Close() }()
-	return dupNamed(f, path)
-}
-
-// dupNamed returns f's descriptor, duplicated, in a file named path: callers show and
-// store Name(), and f is named after /proc/self/fd.
-func dupNamed(f *os.File, path string) (*os.File, error) {
-	fd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_DUPFD_CLOEXEC, 0)
-	runtime.KeepAlive(f)
-	if errno != 0 {
-		return nil, &os.PathError{Op: "dup", Path: path, Err: errno}
-	}
-	return os.NewFile(fd, path), nil
+	return reopenHeld(held, path, flag)
 }
 
 // refusalCause turns the errno of an open that failed because of what the entry is (a

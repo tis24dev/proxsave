@@ -48,19 +48,15 @@ func OpenRegularUnderRoot(path string, flag int, perm os.FileMode) (*os.File, er
 	}
 	defer func() { _ = root.Close() }()
 	base := filepath.Base(path)
-	return OpenRegularVia(func(name string, flag int, perm os.FileMode) (*os.File, error) {
-		if name == path {
-			// os.Root follows a symlink that stays inside the directory; this open
-			// does not. A swap between this check and the open can only land on
-			// something inside the directory, and the type check of OpenRegularVia
-			// still applies to what was opened.
-			if fi, lerr := root.Lstat(base); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ELOOP}
-			}
-			return root.OpenFile(base, flag, perm)
+	return OpenRegularVia(func(_ string, flag int, perm os.FileMode) (*os.File, error) {
+		// os.Root follows a symlink that stays inside the directory; this open does
+		// not. A swap between this check and the open can only land on something
+		// inside the directory, and the type check of OpenRegularVia still applies to
+		// what was opened.
+		if fi, lerr := root.Lstat(base); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ELOOP}
 		}
-		// The /proc/self/fd path of the entry already held by the lease wait.
-		return os.OpenFile(name, flag, perm)
+		return root.OpenFile(base, flag, perm)
 	}, path, flag, perm)
 }
 

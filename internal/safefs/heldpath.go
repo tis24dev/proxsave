@@ -13,6 +13,7 @@ import (
 // descriptor while the call is in flight.
 var (
 	heldRegularOpenat = syscall.Openat
+	heldReopen        = syscall.Open
 	heldChown         = syscall.Chown
 	heldChmod         = syscall.Chmod
 	heldChtimes       = os.Chtimes
@@ -59,6 +60,26 @@ func OpenHeldRegular(dir *os.File, name, path string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
 	}
 	return f, nil
+}
+
+// reopenHeld opens the inode held, an O_PATH descriptor, again with flag (O_NOFOLLOW is
+// dropped, O_CLOEXEC added), through /proc/self/fd: no name is resolved, so what opens is
+// the inode held, whatever happens to its name. A blocking flag waits as an open does, for
+// a lease to break among others. The file is named path, which callers show and store.
+func reopenHeld(held *os.File, path string, flag int) (*os.File, error) {
+	var fd int
+	var err error
+	for {
+		fd, err = heldReopen(ProcFdPath(held.Fd()), (flag&^syscall.O_NOFOLLOW)|syscall.O_CLOEXEC, 0)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	runtime.KeepAlive(held) // held.Fd() is a bare number: held must stay open until the open is done
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 // ChownHeld changes the owner of the inode f holds, through /proc/self/fd (fchown refuses an
