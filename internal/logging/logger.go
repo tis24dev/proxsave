@@ -546,8 +546,10 @@ func (l *Logger) emit(level types.LogLevel, label string, colorOverride string, 
 	message = oneLineRecord(message)
 	if len(l.secrets) > 0 {
 		// Again after the sanitizer: a control or zero-width character inside a secret,
-		// or a line break inside one, hid it from the first pass.
-		message = applySecretForms(message, l.secrets)
+		// or a line break inside one, hid it from the first pass. A mask keeps the last
+		// characters of its secret, so a line break can come back with it: the record is
+		// made one physical line again after this last transformation.
+		message = oneLineRecord(applySecretForms(message, l.secrets))
 	}
 
 	var colorCode string
@@ -774,7 +776,8 @@ func (l *Logger) AppendRaw(message string) {
 	}
 	message = oneLineRecord(message)
 	if len(l.secrets) > 0 {
-		message = applySecretForms(message, l.secrets)
+		// A mask can bring a line break back (see logWithLabel): one line after the last pass.
+		message = oneLineRecord(applySecretForms(message, l.secrets))
 	}
 	timestamp := time.Now().Format(l.timeFormat)
 	// Mirror the raw line to the COLORED tap as an INFO-level line (the same shape

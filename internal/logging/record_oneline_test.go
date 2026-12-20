@@ -228,6 +228,29 @@ func TestSecretMaskedAfterSanitizing(t *testing.T) {
 	}
 }
 
+// The second masking pass can put a line break back: the mask of a registered secret keeps
+// its last characters, and a secret ending in a line feed finds its URL-encoded form only
+// once the sanitizer has removed a zero-width character from the message. The record must
+// stay one physical line after that last pass, in Log and in AppendRaw.
+func TestSecondMaskPassKeepsTheRecordOneLine(t *testing.T) {
+	l, out, path := newFileLogger(t)
+	l.RegisterSecret("abcdefg\nXYZ")
+	l.Info("token %s end", "abcdefg%0A\u200bXYZ")
+	l.AppendRaw("raw abcdefg%0A\u200bXYZ end")
+	lines := readLines(t, l, path)
+	if len(lines) != 2 {
+		t.Fatalf("file has %d lines, want 2: %q", len(lines), lines)
+	}
+	if got := strings.Count(out.String(), "\n"); got != 1 {
+		t.Fatalf("console has %d lines, want 1: %q", got, out.String())
+	}
+	for _, s := range lines {
+		if strings.Contains(s, "abcdefg") {
+			t.Fatalf("secret visible: %q", s)
+		}
+	}
+}
+
 func TestBootstrapConsoleLinesAreOneLine(t *testing.T) {
 	r, w, err := os.Pipe()
 	if err != nil {
