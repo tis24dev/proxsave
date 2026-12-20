@@ -1144,8 +1144,12 @@ type admittedReader struct {
 func (a *admittedReader) Read(p []byte) (int, error) {
 	if a.left <= 0 {
 		var one [1]byte
-		if n, _ := a.r.Read(one[:]); n > 0 {
+		n, err := a.r.Read(one[:])
+		if n > 0 {
 			return 0, fmt.Errorf("%s %w", a.src, errGrewPastAdmitted)
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
 		}
 		return 0, io.EOF
 	}
