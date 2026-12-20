@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/tis24dev/proxsave/internal/config"
 	"github.com/tis24dev/proxsave/internal/logging"
 	"github.com/tis24dev/proxsave/internal/safeexec"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"github.com/tis24dev/proxsave/internal/storage"
 )
 
@@ -586,7 +588,8 @@ func readBoundedChecksumLine(reader io.Reader) ([]byte, bool, error) {
 }
 
 func parseLocalChecksumFile(checksumPath string) (checksum string, err error) {
-	file, err := restoreFS.Open(checksumPath)
+	// On a share another host writes to: regular files only, never a blocking open.
+	file, err := safefs.OpenRegularVia(restoreFS.OpenFile, checksumPath, os.O_RDONLY, 0)
 	if err != nil {
 		return "", fmt.Errorf("read checksum file %s: %w", checksumPath, err)
 	}

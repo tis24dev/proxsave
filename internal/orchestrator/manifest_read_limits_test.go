@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -57,5 +58,37 @@ func TestInspectRcloneMetadataManifestKeepsAManifestAtTheCap(t *testing.T) {
 	m, err := inspectRcloneMetadataManifest(context.Background(), "remote:x.metadata", "remote:x.tar.zst", logger)
 	if err != nil || m.Hostname != "h" {
 		t.Fatalf("a manifest of exactly the cap must load: %v %+v", err, m)
+	}
+}
+
+// The checksum file beside a sidecar on a share goes through the regular-only open too.
+func TestParseLocalChecksumFileRefusesAFIFOAndASymlink(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "a.sha256")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skip(err)
+	}
+	real := filepath.Join(dir, "real")
+	if err := os.WriteFile(real, []byte(strings.Repeat("ab", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "b.sha256")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{fifo, link} {
+		done := make(chan error, 1)
+		go func() { _, err := parseLocalChecksumFile(p); done <- err }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("%s was read", filepath.Base(p))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s blocked", filepath.Base(p))
+		}
+	}
+	if sum, err := parseLocalChecksumFile(real); err != nil || sum != strings.Repeat("ab", 32) {
+		t.Fatalf("a regular file must still be read: %q %v", sum, err)
 	}
 }
