@@ -262,3 +262,26 @@ func TestMarkSeenLeavesNoTmp(t *testing.T) {
 		}
 	}
 }
+
+// TestMarkSeenDoesNotFollowPlantedTmpSymlink: LOG_PATH may be on a share another host
+// writes. A symlink planted at the old fixed temp name must not be written through.
+func TestMarkSeenDoesNotFollowPlantedTmpSymlink(t *testing.T) {
+	base := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, StatePath(base)+".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkSeen(testLoc(base), "0.30.0"); err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatalf("the file the planted link names was changed: %q", b)
+	}
+	fi, err := os.Lstat(StatePath(base))
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("flag is %v, %v; want a regular 0600 file", fi, err)
+	}
+}
