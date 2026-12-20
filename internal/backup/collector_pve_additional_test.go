@@ -193,6 +193,7 @@ func TestCollectDetailedPVEBackups(t *testing.T) {
 		logger := newTestLogger()
 		cfg := GetDefaultCollectorConfig()
 		collector := NewCollector(logger, cfg, tmpDir, "pve", false)
+		fakeFree(t, 1<<50)
 
 		storage := pveStorageEntry{
 			Name: "local",
@@ -232,6 +233,7 @@ func TestCollectDetailedPVEBackups(t *testing.T) {
 		logger := newTestLogger()
 		cfg := GetDefaultCollectorConfig()
 		collector := NewCollector(logger, cfg, tmpDir, "pve", false)
+		fakeFree(t, 1<<50)
 
 		storage := pveStorageEntry{Name: "local", Path: storagePath}
 		metaDir := filepath.Join(tmpDir, "meta")
@@ -260,6 +262,7 @@ func TestCollectDetailedPVEBackups(t *testing.T) {
 		logger := newTestLogger()
 		cfg := GetDefaultCollectorConfig()
 		collector := NewCollector(logger, cfg, tmpDir, "pve", true) // dry-run = true
+		fakeFree(t, 1<<50)
 
 		storage := pveStorageEntry{Name: "local", Path: storagePath}
 		metaDir := filepath.Join(tmpDir, "meta")
@@ -297,6 +300,7 @@ func TestCollectDetailedPVEBackups(t *testing.T) {
 		cfg.BackupSmallPVEBackups = true
 		cfg.MaxPVEBackupSizeBytes = 1024 * 1024 // 1MB
 		collector := NewCollector(logger, cfg, tmpDir, "pve", false)
+		fakeFree(t, 1<<50)
 
 		storage := pveStorageEntry{Name: "local", Path: storagePath}
 		metaDir := filepath.Join(tmpDir, "meta")
@@ -336,6 +340,7 @@ func TestCollectDetailedPVEBackups(t *testing.T) {
 		cfg := GetDefaultCollectorConfig()
 		cfg.PVEBackupIncludePattern = "vm-100"
 		collector := NewCollector(logger, cfg, tmpDir, "pve", false)
+		fakeFree(t, 1<<50)
 
 		storage := pveStorageEntry{Name: "local", Path: storagePath}
 		metaDir := filepath.Join(tmpDir, "meta")
@@ -370,6 +375,7 @@ func TestCollectDetailedPVEBackups(t *testing.T) {
 		cfg := GetDefaultCollectorConfig()
 		cfg.PxarFileIncludePatterns = []string{} // Empty patterns - should use defaults
 		collector := NewCollector(logger, cfg, tmpDir, "pve", false)
+		fakeFree(t, 1<<50)
 
 		storage := pveStorageEntry{Name: "local", Path: storagePath}
 		metaDir := filepath.Join(tmpDir, "meta")
@@ -399,6 +405,7 @@ func TestCollectDetailedPVEBackups(t *testing.T) {
 		logger := newTestLogger()
 		cfg := GetDefaultCollectorConfig()
 		collector := NewCollector(logger, cfg, tmpDir, "pve", false)
+		fakeFree(t, 1<<50)
 
 		storage := pveStorageEntry{Name: "local", Path: storagePath}
 		metaDir := filepath.Join(tmpDir, "meta")

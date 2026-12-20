@@ -852,6 +852,7 @@ func TestPVEStoragePipeline(t *testing.T) {
 
 func TestCollectPVEStorageMetadata_UsesPathSafeKeyForUnsafeStorageName(t *testing.T) {
 	collector := newPVECollector(t)
+	fakeFree(t, 1<<50)
 	collector.config.BackupSmallPVEBackups = true
 	collector.config.MaxPVEBackupSizeBytes = 1024 * 1024
 	collector.config.PVEBackupIncludePattern = "vm-100"
