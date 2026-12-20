@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -112,6 +113,54 @@ func TestWriteLegacyMetadataAliasDoesNotFollowPlantedSymlink(t *testing.T) {
 
 	requireVictimUntouched(t, victim)
 	requireRegularMode(t, alias, backup.ArtifactFilePerm)
+	requireNoTempLeft(t, share)
+}
+
+// The alias is copied from .manifest.json on the same share: a manifest the share's writer
+// swapped for a link must not be read through, and a FIFO must not block the run.
+func TestWriteLegacyMetadataAliasDoesNotReadTheManifestThroughASymlink(t *testing.T) {
+	share := t.TempDir()
+	archive := filepath.Join(share, "h-backup-20261220-020000.tar")
+	manifest := archive + ".manifest.json"
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, manifest); err != nil {
+		t.Fatal(err)
+	}
+	alias := archive + ".metadata"
+
+	o := New(newTestLogger(), false)
+	o.writeLegacyMetadataAlias(&backupWorkspace{fs: osFS{}}, &backupArtifacts{archivePath: archive, manifestPath: manifest})
+
+	if b, err := os.ReadFile(alias); err == nil && strings.Contains(string(b), "SECRET") {
+		t.Fatalf("the alias holds what the link names: %q", b)
+	}
+	requireNoTempLeft(t, share)
+}
+
+func TestWriteLegacyMetadataAliasDoesNotBlockOnAFifoManifest(t *testing.T) {
+	share := t.TempDir()
+	archive := filepath.Join(share, "h-backup-20261220-020000.tar")
+	manifest := archive + ".manifest.json"
+	if err := syscall.Mkfifo(manifest, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		o := New(newTestLogger(), false)
+		o.writeLegacyMetadataAlias(&backupWorkspace{fs: osFS{}}, &backupArtifacts{archivePath: archive, manifestPath: manifest})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writeLegacyMetadataAlias blocked on a FIFO manifest")
+	}
+	if _, err := os.Lstat(archive + ".metadata"); err == nil {
+		t.Fatal("an alias was written from a FIFO")
+	}
 	requireNoTempLeft(t, share)
 }
 

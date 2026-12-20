@@ -1405,12 +1405,13 @@ func copyFileWithPerm(fs FS, src, dest string, perm os.FileMode) (err error) {
 // copyFileReplacing is copyFileWithPerm for a destination on a share another host can
 // write: the copy goes to an exclusive random temp in the destination directory and is
 // renamed over dest, so a symlink planted at the predictable name is replaced, never
-// followed. perm is set with fchmod on the descriptor.
+// followed. The source is on the same share, so it is opened without following a link
+// and refused unless it is a regular file (a FIFO cannot block the open).
 func copyFileReplacing(fs FS, src, dest string, perm os.FileMode) (err error) {
 	if fs == nil {
 		fs = osFS{}
 	}
-	in, err := fs.Open(src)
+	in, err := safefs.OpenRegularVia(fs.OpenFile, src, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
