@@ -359,11 +359,13 @@ func (l extractedLinks) record(r *parentResolver, destRoot string, h *tar.Header
 	if err != nil {
 		return
 	}
-	if h.Typeflag == tar.TypeSymlink {
+	switch h.Typeflag {
+	case tar.TypeSymlink:
 		l[landed] = h.Name
-		return
+	case tar.TypeReg, tar.TypeLink:
+		// Only a file or a hardlink really written over the name replaces the link.
+		delete(l, landed)
 	}
-	delete(l, landed)
 }
 
 // canonicalizeRestoreHeader rewrites the name of a header, and the link name of a

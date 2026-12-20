@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"archive/tar"
 	"context"
 	"os"
 	"path/filepath"
@@ -602,5 +603,28 @@ func TestExtract_LinkCreatedThroughAHostAliasIsALeafUnderTheRealName(t *testing.
 	}
 	if rpExists(filepath.Join(root, "etc", "cron.d", "evil")) {
 		t.Fatal("a file was written through a link this run created")
+	}
+}
+
+// Review finding 1: an entry that writes nothing (a FIFO) must not make the run
+// forget a symlink it created, nor drop the resolution cache.
+func TestExtract_UnsupportedEntryDoesNotForgetATrackedSymlink(t *testing.T) {
+	rpUseRealFS(t)
+	root := rpRoot(t)
+	rpMkdirs(t, root, "home/data", "root", "etc/cron.d")
+	if err := os.Symlink(filepath.Join(root, "home", "data"), filepath.Join(root, "root", "data")); err != nil {
+		t.Fatal(err)
+	}
+	archive := rpWriteTar(t, []rpEntry{
+		rpSym("./home/data/x", filepath.Join(root, "etc", "cron.d")),
+		{name: "./home/data/x", typ: tar.TypeFifo, mode: 0o644},
+		rpFile("./root/data/x/evil", "pwn"),
+	})
+	cat := rpCustomCategory("user_data", "./home/", "./root/")
+	if _, err := rpSelective(t, archive, root, []Category{cat}, false); err != nil {
+		t.Fatal(err)
+	}
+	if rpExists(filepath.Join(root, "etc", "cron.d", "evil")) {
+		t.Fatal("a file was written through a symlink the run had created and the FIFO had not replaced")
 	}
 }

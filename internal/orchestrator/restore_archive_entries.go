@@ -18,20 +18,22 @@ const restoreTempPattern = ".proxsave-tmp-*"
 
 // extractTarEntry extracts a single TAR entry, preserving all attributes including atime/ctime
 func extractTarEntry(tarReader *tar.Reader, header *tar.Header, destRoot string, logger *logging.Logger) error {
-	return extractTarEntryFrom(tarReader, header, destRoot, logger, "", nil)
+	_, err := extractTarEntryFrom(tarReader, header, destRoot, logger, "", nil)
+	return err
 }
 
 // extractTarEntryFrom is extractTarEntry for a caller that already resolved the
-// source of a hardlink and checked it: that very path is what gets linked.
-func extractTarEntryFrom(tarReader *tar.Reader, header *tar.Header, destRoot string, logger *logging.Logger, hardlinkSource string, resolver *parentResolver) error {
+// source of a hardlink and checked it: that very path is what gets linked. wrote is
+// false when the entry was skipped by a guard or has a type that is not restored.
+func extractTarEntryFrom(tarReader *tar.Reader, header *tar.Header, destRoot string, logger *logging.Logger, hardlinkSource string, resolver *parentResolver) (wrote bool, err error) {
 	target, cleanDestRoot, err := sanitizeRestoreEntryTargetWithFS(restoreFS, destRoot, header.Name)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	skip, err := shouldSkipRestoreEntryTarget(header, target, cleanDestRoot, logger)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !skip {
 		// The guards also hold for the path the entry really reaches when a parent
@@ -39,17 +41,17 @@ func extractTarEntryFrom(tarReader *tar.Reader, header *tar.Header, destRoot str
 		if guarded := resolvedGuardTarget(resolver, target, cleanDestRoot); guarded != target {
 			skip, err = shouldSkipRestoreEntryTarget(header, guarded, cleanDestRoot, logger)
 			if err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 	if skip {
-		return nil
+		return false, nil
 	}
 
 	// Create parent directories
 	if err := restoreFS.MkdirAll(filepath.Dir(target), 0755); err != nil {
-		return fmt.Errorf("create parent directory: %w", err)
+		return false, fmt.Errorf("create parent directory: %w", err)
 	}
 
 	return extractTypedTarEntry(tarReader, header, target, cleanDestRoot, logger, hardlinkSource)
@@ -89,19 +91,19 @@ func shouldSkipRestoreEntryTarget(header *tar.Header, target, cleanDestRoot stri
 	return false, nil
 }
 
-func extractTypedTarEntry(tarReader *tar.Reader, header *tar.Header, target, cleanDestRoot string, logger *logging.Logger, hardlinkSource string) error {
+func extractTypedTarEntry(tarReader *tar.Reader, header *tar.Header, target, cleanDestRoot string, logger *logging.Logger, hardlinkSource string) (wrote bool, err error) {
 	switch header.Typeflag {
 	case tar.TypeDir:
-		return extractDirectory(target, header, logger)
+		return true, extractDirectory(target, header, logger)
 	case tar.TypeReg:
-		return extractRegularFile(tarReader, target, header, logger)
+		return true, extractRegularFile(tarReader, target, header, logger)
 	case tar.TypeSymlink:
-		return extractSymlink(target, header, cleanDestRoot, logger)
+		return true, extractSymlink(target, header, cleanDestRoot, logger)
 	case tar.TypeLink:
-		return extractHardlinkFrom(target, header, cleanDestRoot, hardlinkSource)
+		return true, extractHardlinkFrom(target, header, cleanDestRoot, hardlinkSource)
 	default:
 		logger.Debug("Skipping unsupported file type %d: %s", header.Typeflag, header.Name)
-		return nil
+		return false, nil
 	}
 }
 

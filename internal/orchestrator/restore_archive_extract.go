@@ -263,7 +263,8 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 				continue
 			}
 		}
-		if err := extractTarEntryFrom(tarReader, header, opts.destRoot, opts.logger, hardlinkFrom, resolver); err != nil {
+		wrote, err := extractTarEntryFrom(tarReader, header, opts.destRoot, opts.logger, hardlinkFrom, resolver)
+		if err != nil {
 			opts.logger.Warning("Failed to extract %s: %v", header.Name, err)
 			stats.filesFailed++
 			if header.Typeflag == tar.TypeSymlink {
@@ -272,8 +273,10 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 			continue
 		}
 
-		resolver.wrote(header)
-		links.record(resolver, opts.destRoot, header)
+		if wrote {
+			resolver.wrote(header)
+			links.record(resolver, opts.destRoot, header)
+		}
 		stats.filesExtracted++
 		extractedSet[dedupCleanArchivePath(header.Name)] = true
 		extractionLog.recordRestored(header.Name)
