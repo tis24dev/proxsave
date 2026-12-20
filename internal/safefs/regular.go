@@ -14,35 +14,68 @@ import (
 // cause, so it stays a bare phrase.
 var ErrNotRegular = errors.New("not a regular file")
 
+// Opener is os.OpenFile or a seam standing in for it.
+type Opener func(path string, flag int, perm os.FileMode) (*os.File, error)
+
 // OpenRegular opens path for a directory another host can write to (a network share), and
 // refuses anything that is not a regular file. The final component is opened with
-// O_NOFOLLOW|O_NONBLOCK by openat on a descriptor of its directory, so it is never
-// resolved through a symlink (even one that stays inside the directory) and a planted
-// FIFO cannot block the open; the descriptor is then checked with fstat and O_NONBLOCK is
-// cleared again, so reads and writes behave as on an ordinary open. flag is the caller's
-// (O_CREATE and O_EXCL are honoured by the kernel; O_NOFOLLOW and O_NONBLOCK are added
-// here). A refusal is a *os.PathError wrapping ErrNotRegular.
+// O_NOFOLLOW|O_NONBLOCK, so it is never resolved through a symlink (even one that stays
+// inside the directory) and a planted FIFO cannot block the open; the descriptor is then
+// checked with fstat and O_NONBLOCK is cleared again, so reads and writes behave as on an
+// ordinary open. flag is the caller's (O_CREATE and O_EXCL are honoured by the kernel;
+// O_NOFOLLOW and O_NONBLOCK are added here). A refusal is a *os.PathError wrapping
+// ErrNotRegular.
 //
 // The directory part of path is the caller's configuration and is resolved normally; only
 // the final component is the share writer's.
 func OpenRegular(path string, flag int, perm os.FileMode) (*os.File, error) {
-	dir, base := filepath.Split(path)
-	if base == "" || base == "." || base == ".." {
-		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
-	}
-	if dir == "" {
-		dir = "."
-	}
-	parent, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = parent.Close() }()
-	return openRegularAt(parent, base, path, flag, perm)
+	return OpenRegularVia(os.OpenFile, path, flag, perm)
 }
 
-// OpenRegularAt is OpenRegular on a directory the caller already holds open: name is a
-// single component of dir. path is only used to name the file in errors.
+// OpenRegularVia is OpenRegular through open, the seam a caller already has for os.OpenFile.
+func OpenRegularVia(open Opener, path string, flag int, perm os.FileMode) (*os.File, error) {
+	f, err := open(path, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
+	if err != nil {
+		// A symlink (ELOOP), a FIFO nobody reads (ENXIO) and a directory (EISDIR) fail the
+		// open itself: say what the entry is, not the errno that tells it apart.
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EISDIR) {
+			if fi, lerr := os.Lstat(path); lerr == nil && !fi.Mode().IsRegular() {
+				return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+			}
+		}
+		return nil, err
+	}
+	if f == nil {
+		return nil, nil
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+	}
+	// Back to blocking mode: the O_NONBLOCK was only there to keep the open from hanging.
+	rc, err := f.SyscallConn()
+	if err == nil {
+		var serr error
+		if cerr := rc.Control(func(fd uintptr) { serr = syscall.SetNonblock(int(fd), false) }); cerr != nil {
+			serr = cerr
+		}
+		err = serr
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return f, nil
+}
+
+// OpenRegularAt is OpenRegular by openat on a directory the caller already holds open:
+// name is a single component of dir, so nothing but the held directory is resolved. path
+// is only used to name the file in errors.
 func OpenRegularAt(dir *os.File, name, path string, flag int, perm os.FileMode) (*os.File, error) {
 	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
 		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,20 +32,20 @@ func (o *Orchestrator) fsIoTimeout() time.Duration {
 	return time.Duration(o.cfg.FsIoTimeoutSeconds) * time.Second
 }
 
-// boundedCopyFile copies src to dest, bounding the whole open(src)+open(dest)+
-// io.Copy+Sync as a single unit via safefs so a dead/stale mount on EITHER endpoint
-// cannot wedge the caller. It delegates to copyFileReplacing (preserving the FS seam):
-// dest is on a share another host can write, so the copy goes through a temp file
-// renamed over dest. timeout<=0 means unbounded (FS_IO_TIMEOUT=0 opt-out). On timeout safefs abandons the worker goroutine (the
-// kernel call is not cancelled; fds are reclaimed at process exit) and returns a
-// *safefs.TimeoutError wrapping safefs.ErrTimeout. Intended for best-effort
-// shipping of the (small) run log, not for completeness-critical restore copies.
-func boundedCopyFile(ctx context.Context, fs FS, src, dest string, timeout time.Duration) error {
+// boundedCopyReplacing writes what r yields to dest, bounding the whole temp create +
+// io.Copy + Sync + rename as a single unit via safefs so a dead/stale mount on dest cannot
+// wedge the caller. dest is on a share another host can write, so the copy goes through a
+// temp file renamed over dest (safefs.CopyReplacing), mode 0640. timeout<=0 means unbounded
+// (FS_IO_TIMEOUT=0 opt-out). On timeout safefs abandons the worker goroutine (the kernel
+// call is not cancelled; fds are reclaimed at process exit) and returns a
+// *safefs.TimeoutError wrapping safefs.ErrTimeout. Intended for best-effort shipping of the
+// (small) run log, not for completeness-critical restore copies.
+func boundedCopyReplacing(ctx context.Context, fs FS, r io.Reader, dest string, timeout time.Duration) error {
 	if timeout <= 0 {
-		return copyFileReplacing(fs, src, dest, 0o640)
+		return safefs.CopyReplacing(fs, dest, r, 0o640)
 	}
 	_, err := safefs.Run(ctx, "logcopy", dest, timeout, func() (struct{}, error) {
-		return struct{}{}, copyFileReplacing(fs, src, dest, 0o640)
+		return struct{}{}, safefs.CopyReplacing(fs, dest, r, 0o640)
 	})
 	return err
 }
@@ -558,6 +559,11 @@ func (o *Orchestrator) dispatchLogFile(ctx context.Context, logFilePath string) 
 	// cancelled (Ctrl+C); FS_IO_TIMEOUT alone bounds it.
 	timeout := o.fsIoTimeout()
 
+	// The log is opened once (see dispatchSource) and every destination reads that
+	// descriptor, never the name again.
+	src := newDispatchSource(fs, logFilePath, timeout)
+	defer src.close()
+
 	// Copy to secondary storage. Bound the dir-create and the copy: both the source
 	// read (LOG_PATH) and the destination write (SecondaryLogPath) may be dead mounts.
 	if o.cfg.SecondaryEnabled && o.cfg.SecondaryLogPath != "" {
@@ -568,8 +574,11 @@ func (o *Orchestrator) dispatchLogFile(ctx context.Context, logFilePath string) 
 		// Each failure is one fact line and the outcome; the full error and the path
 		// it names stay in DEBUG. A dry run writes nothing: the Secondary copy has no
 		// check that only reads, so it goes straight to the SKIP (no directory created).
-		var mkErr error
+		var srcErr, mkErr error
 		if !o.dryRun {
+			srcErr = src.open()
+		}
+		if !o.dryRun && !replaced(srcErr) {
 			_, mkErr = safefs.Run(context.Background(), "logmkdir", o.cfg.SecondaryLogPath, timeout, func() (struct{}, error) {
 				return struct{}{}, fs.MkdirAll(o.cfg.SecondaryLogPath, 0755)
 			})
@@ -578,6 +587,10 @@ func (o *Orchestrator) dispatchLogFile(ctx context.Context, logFilePath string) 
 		case o.dryRun:
 			o.logger.Debug("Log copy: dry run, %s not copied to %s (no directory created)", logFilePath, secondaryLogPath)
 			o.logger.Skip("Log copy: dry run mode")
+		case replaced(srcErr):
+			o.logger.Debug("Secondary log copy: source log %s is not a regular file any more: %v", logFilePath, srcErr)
+			o.logger.Info("%s", replacedSourceFact)
+			o.logger.Warning("%s Log not copied to secondary", theme.SymbolWarning)
 		case mkErr != nil && errors.Is(mkErr, safefs.ErrTimeout):
 			o.logger.Debug("Secondary log copy: creating %s timed out after %s (dead/stale mount?): %v", o.cfg.SecondaryLogPath, timeout, mkErr)
 			o.logger.Info("  Directory not created: timed out after %s", safefs.WholeSeconds(timeout))
@@ -587,7 +600,11 @@ func (o *Orchestrator) dispatchLogFile(ctx context.Context, logFilePath string) 
 			o.logger.Info("  Directory not created: %s", safefs.SystemErrorText(mkErr))
 			o.logger.Warning("%s Log not copied to secondary", theme.SymbolWarning)
 		default:
-			switch err := boundedCopyFile(context.Background(), fs, logFilePath, secondaryLogPath, timeout); {
+			err := srcErr
+			if err == nil {
+				err = boundedCopyReplacing(context.Background(), fs, src.reader(), secondaryLogPath, timeout)
+			}
+			switch {
 			case err == nil:
 				o.logger.Info("%s Log copied to secondary", theme.SymbolSuccess)
 			case errors.Is(err, safefs.ErrTimeout):
@@ -615,10 +632,7 @@ func (o *Orchestrator) dispatchLogFile(ctx context.Context, logFilePath string) 
 			// outside it is refused: nothing is copied there.
 			// The source probe still runs: its result stays in DEBUG beside the refusal.
 			cloudRoot, outside := storage.LocalCloudLogOutside(cloudBase, o.cfg.CloudRemote)
-			_, probeErr := safefs.Run(context.Background(), "logstat", logFilePath, timeout, func() (struct{}, error) {
-				_, e := fs.Stat(logFilePath)
-				return struct{}{}, e
-			})
+			probeErr := src.open()
 			switch {
 			case outside:
 				o.logger.Debug("Cloud log copy: CLOUD_LOG_PATH %s resolves to %s, outside the CLOUD_REMOTE directory %s", cloudBase, destination, cloudRoot)
@@ -628,13 +642,20 @@ func (o *Orchestrator) dispatchLogFile(ctx context.Context, logFilePath string) 
 					o.logger.Debug("Cloud log copy: source log %s is readable", logFilePath)
 				}
 				o.logger.Info("  CLOUD_LOG_PATH: outside %s", cloudRoot)
+				if replaced(probeErr) {
+					o.logger.Info("%s", replacedSourceFact)
+				}
 				o.logger.Warning("%s Log not copied to cloud", theme.SymbolWarning)
 			case probeErr != nil && errors.Is(probeErr, safefs.ErrTimeout):
 				o.logger.Debug("Cloud log copy: source log %s unreachable after %s (dead/stale mount?): %v", logFilePath, timeout, probeErr)
 				o.logger.Info("  Source log not accessible: timed out after %s", safefs.WholeSeconds(timeout))
 				o.logger.Warning("%s Log not copied to cloud", theme.SymbolWarning)
+			case replaced(probeErr):
+				o.logger.Debug("Cloud log copy: source log %s is not a regular file any more: %v", logFilePath, probeErr)
+				o.logger.Info("%s", replacedSourceFact)
+				o.logger.Warning("%s Log not copied to cloud", theme.SymbolWarning)
 			case probeErr != nil:
-				o.logger.Debug("Cloud log copy: cannot stat source log %s: %v", logFilePath, probeErr)
+				o.logger.Debug("Cloud log copy: cannot open source log %s: %v", logFilePath, probeErr)
 				o.logger.Info("  Source log not accessible: %s", safefs.SystemErrorText(probeErr))
 				o.logger.Warning("%s Log not copied to cloud", theme.SymbolWarning)
 			case o.dryRun:
@@ -651,8 +672,20 @@ func (o *Orchestrator) dispatchLogFile(ctx context.Context, logFilePath string) 
 				if o.copyLogToCloudFn != nil {
 					upload = o.copyLogToCloudFn
 				}
+				// rclone takes a path: it gets a private local copy of the descriptor, never
+				// the share's name.
+				uploadPath, cleanup, copyErr := src.privateCopy()
 				var permErr *logPermissionsError
-				switch err := upload(context.Background(), logFilePath, destination); {
+				var err error
+				if copyErr == nil {
+					err = upload(context.Background(), uploadPath, destination)
+				}
+				cleanup()
+				switch {
+				case copyErr != nil:
+					o.logger.Debug("Cloud log copy: private copy of %s failed: %v", logFilePath, copyErr)
+					o.logger.Info("  Copy failed: %s", safefs.SystemErrorText(copyErr))
+					o.logger.Warning("%s Log not copied to cloud", theme.SymbolWarning)
 				case errors.As(err, &permErr):
 					o.logger.Debug("Cloud log copy: %s uploaded, mode not set: %v", destination, permErr.err)
 					o.logger.Info("  Permissions failed: %s: %s", filepath.Base(destination), safefs.SystemErrorText(permErr.err))
@@ -684,7 +717,7 @@ func (o *Orchestrator) dispatchLogFile(ctx context.Context, logFilePath string) 
 		}
 	}
 
-	o.dispatchLogToBlocks(logFilePath)
+	o.dispatchLogToBlocks(src)
 	return nil
 }
 
@@ -699,7 +732,8 @@ type blockLogUploader interface {
 // this run. Like the other copies it runs on a background context: the log must still
 // ship after a Ctrl+C; the client bounds its own calls (10 s to connect, 120 s for an
 // answer).
-func (o *Orchestrator) dispatchLogToBlocks(logFilePath string) {
+func (o *Orchestrator) dispatchLogToBlocks(src *dispatchSource) {
+	logFilePath := src.path
 	for _, b := range o.backupBlocks {
 		uploader, ok := b.(blockLogUploader)
 		if !ok {
@@ -717,7 +751,24 @@ func (o *Orchestrator) dispatchLogToBlocks(logFilePath string) {
 			continue
 		}
 		o.logger.Info("PBS: %s", snapshot)
-		if cause := uploader.UploadLog(context.Background(), logFilePath); cause != nil {
+		// The PBS client takes a path: it gets a private local copy of the descriptor.
+		uploadPath, cleanup, copyErr := "", func() {}, src.open()
+		if copyErr == nil {
+			uploadPath, cleanup, copyErr = src.privateCopy()
+		}
+		if copyErr != nil {
+			o.logger.Debug("PBS log copy: source log %s not readable for the upload: %v", logFilePath, copyErr)
+			if replaced(copyErr) {
+				o.logger.Info("%s", replacedSourceFact)
+			} else {
+				o.logger.Info("  Copy failed: %s", safefs.SystemErrorText(copyErr))
+			}
+			o.logger.Warning("%s Log not copied to PBS", theme.SymbolWarning)
+			continue
+		}
+		cause := uploader.UploadLog(context.Background(), uploadPath)
+		cleanup()
+		if cause != nil {
 			o.logger.Debug("PBS log copy: upload of %s to %s failed: %s", logFilePath, snapshot, cause.Text)
 			for _, line := range cause.Facts() {
 				o.logger.Info("%s", line)

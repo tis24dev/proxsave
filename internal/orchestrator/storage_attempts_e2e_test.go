@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +41,8 @@ func fakeRcloneOnPath(t *testing.T, script string) *[]time.Duration {
 }
 
 // visibleLines are the lines an operator sees (no DEBUG), without timestamps.
+var privateLogDirRe = regexp.MustCompile(`\S*/proxsave-log-\d+/`)
+
 func visibleLines(out string) []string {
 	var lines []string
 	for line := range strings.SplitSeq(strings.TrimRight(out, "\n"), "\n") {
@@ -303,7 +306,10 @@ func TestDispatchLogFileCloudLocalDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read the fake rclone record: %v", err)
 	}
-	requireExactLines(t, strings.Split(strings.TrimSpace(string(data)), "\n"),
+	// rclone takes a path, so it is handed a private copy of the log in a random
+	// directory (same base name), not the log's own name.
+	recorded := privateLogDirRe.ReplaceAllString(strings.TrimSpace(string(data)), filepath.Dir(src)+"/")
+	requireExactLines(t, strings.Split(recorded, "\n"),
 		"copyto "+src+" "+dest,
 		"lsl "+dest,
 	)
@@ -396,7 +402,7 @@ func TestDispatchLogFileCloudLogPathOutsideKeepsTheProbe(t *testing.T) {
 		"INFO       CLOUD_LOG_PATH: outside /mnt/cloud",
 		"WARNING  ⚠ Log not copied to cloud",
 	)
-	if !strings.Contains(buf.String(), "source log "+src+" not accessible either: stat "+src+": permission denied") {
+	if !strings.Contains(buf.String(), "source log "+src+" not accessible either: open "+src+": permission denied") {
 		t.Fatalf("the probe result must be in DEBUG:\n%s", buf.String())
 	}
 }

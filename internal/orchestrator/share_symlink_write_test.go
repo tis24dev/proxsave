@@ -56,7 +56,7 @@ func requireNoTempLeft(t *testing.T, dir string) {
 	}
 }
 
-func TestBoundedCopyFileDoesNotFollowPlantedSymlink(t *testing.T) {
+func TestBoundedCopyReplacingDoesNotFollowPlantedSymlink(t *testing.T) {
 	share := t.TempDir()
 	src := filepath.Join(t.TempDir(), "run.log")
 	if err := os.WriteFile(src, []byte("log body"), 0o600); err != nil {
@@ -65,8 +65,13 @@ func TestBoundedCopyFileDoesNotFollowPlantedSymlink(t *testing.T) {
 	dest := filepath.Join(share, "backup-host-20261220-020000.log")
 	victim := plantSymlink(t, dest)
 
-	if err := boundedCopyFile(context.Background(), osFS{}, src, dest, 5*time.Second); err != nil {
-		t.Fatalf("boundedCopyFile: %v", err)
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	if err := boundedCopyReplacing(context.Background(), osFS{}, in, dest, 5*time.Second); err != nil {
+		t.Fatalf("boundedCopyReplacing: %v", err)
 	}
 	requireVictimUntouched(t, victim)
 	requireRegularMode(t, dest, 0o640)
