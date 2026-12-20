@@ -380,13 +380,72 @@ func TestResolveHeldDirFailedFstatfsFailsTheResolution(t *testing.T) {
 	}
 }
 
-func openFdCount(t *testing.T) int {
+// openFdPairs lists the descriptors of the process as "number -> target" pairs, read from
+// /proc/self/fd. The descriptor of the directory read itself is left out. A pair is what
+// identifies a descriptor: another test closing its own in the middle changes the count,
+// never a pair that was there before.
+func openFdPairs(t *testing.T) map[string]string {
 	t.Helper()
-	entries, err := os.ReadDir("/proc/self/fd")
+	dir, err := os.Open("/proc/self/fd")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(entries)
+	own := strconv.Itoa(int(dir.Fd()))
+	names, err := dir.Readdirnames(-1)
+	_ = dir.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := make(map[string]string, len(names))
+	for _, n := range names {
+		if n == own {
+			continue
+		}
+		target, err := os.Readlink("/proc/self/fd/" + n)
+		if err != nil {
+			continue // closed by someone else since the listing
+		}
+		pairs[n] = target
+	}
+	return pairs
+}
+
+// newFdPairs returns the pairs of after that were not in before.
+func newFdPairs(before, after map[string]string) []string {
+	var added []string
+	for n, target := range after {
+		if before[n] != target {
+			added = append(added, n+" -> "+target)
+		}
+	}
+	return added
+}
+
+// Closing descriptors that were open before is not a leak; a new one is.
+func TestNewFdPairsIgnoresClosuresAndSeesNewDescriptors(t *testing.T) {
+	a, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	before := openFdPairs(t)
+	if before[strconv.Itoa(int(a.Fd()))] == "" {
+		t.Fatalf("the open descriptor is not listed: %v", before)
+	}
+	_ = a.Close()
+	if got := newFdPairs(before, openFdPairs(t)); len(got) != 0 {
+		t.Fatalf("a closure showed up as new pairs: %v", got)
+	}
+	// Another target: the number of the closed descriptor is reused, and a pair with the
+	// same number and the same target would be the one that was there before.
+	b, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close() }()
+	if got := newFdPairs(before, openFdPairs(t)); len(got) != 1 {
+		t.Fatalf("a new descriptor is not seen: %v", got)
+	}
 }
 
 // A resolution closes every descriptor it opened on the way, links and descents included:
@@ -402,7 +461,7 @@ func TestResolveHeldDirLeavesNoDescriptorBehind(t *testing.T) {
 	if err := os.Symlink("l1/b", filepath.Join(base, "l2")); err != nil {
 		t.Fatal(err)
 	}
-	before := openFdCount(t)
+	before := openFdPairs(t)
 	for _, p := range []string{filepath.Join(base, "a", "b"), filepath.Join(base, "l2")} {
 		for range 5 {
 			h, err := ResolveHeldDir(p)
@@ -412,7 +471,7 @@ func TestResolveHeldDirLeavesNoDescriptorBehind(t *testing.T) {
 			h.Close()
 		}
 	}
-	if after := openFdCount(t); after != before {
-		t.Fatalf("%d descriptors open after the resolutions, %d before", after, before)
+	if added := newFdPairs(before, openFdPairs(t)); len(added) != 0 {
+		t.Fatalf("descriptors left open by the resolutions: %v", added)
 	}
 }
