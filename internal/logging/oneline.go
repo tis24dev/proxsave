@@ -40,7 +40,7 @@ func oneLineRecord(s string) string {
 		return s
 	}
 	var b strings.Builder
-	for _, p := range strings.Split(s, "\n") {
+	for p := range strings.SplitSeq(s, "\n") {
 		if p == "" {
 			continue
 		}

@@ -130,10 +130,10 @@ func registerURLComponentSecrets(logger *logging.Logger, rawURL string) {
 			logger.RegisterSecret(password)
 		}
 	}
-	for _, seg := range strings.Split(u.Path, "/") {
+	for seg := range strings.SplitSeq(u.Path, "/") {
 		register(seg)
 	}
-	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+	for seg := range strings.SplitSeq(u.EscapedPath(), "/") {
 		register(seg)
 	}
 	for _, values := range u.Query() {
