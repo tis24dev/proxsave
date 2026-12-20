@@ -247,7 +247,7 @@ func TestInspectRcloneBundleManifestRefusesWhatABundleNeverHolds(t *testing.T) {
 		}),
 	} {
 		t.Run(name, func(t *testing.T) {
-			fakeRclone(t, "exec cat "+path)
+			fakeRclone(t, "exec cat "+shellQuote(path))
 			done := make(chan error, 1)
 			go func() {
 				_, err := inspectRcloneBundleManifest(context.Background(), "remote:x.bundle.tar", quietLogger())
@@ -262,6 +262,31 @@ func TestInspectRcloneBundleManifestRefusesWhatABundleNeverHolds(t *testing.T) {
 				t.Fatal("blocked")
 			}
 		})
+	}
+}
+
+// The fake rclone takes the bundle path through the shell: a path with a space and a single
+// quote must still reach cat intact, so the refusal comes from the bundle and not from a
+// broken script.
+func TestInspectRcloneBundleManifestReadsAPathWithSpacesAndQuotes(t *testing.T) {
+	src := writeBundleFile(t, func(tw *tar.Writer) {
+		regEntry(t, tw, "x.metadata", append(bytes.Repeat([]byte(" "), 2<<20), []byte(`{"hostname":"h"}`)...))
+	})
+	dir := filepath.Join(t.TempDir(), "a dir with 'quote'")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "x.bundle.tar")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeRclone(t, "exec cat "+shellQuote(path))
+	if _, err := inspectRcloneBundleManifest(context.Background(), "remote:x.bundle.tar", quietLogger()); !errors.Is(err, safefs.ErrTooLarge) {
+		t.Fatalf("err = %v, want ErrTooLarge", err)
 	}
 }
 
@@ -358,7 +383,7 @@ func TestInspectRcloneBundleManifestStopsWhenAChildKeepsThePipe(t *testing.T) {
 	path := writeBundleFile(t, func(tw *tar.Writer) {
 		regEntry(t, tw, "x.metadata", append(bytes.Repeat([]byte(" "), 2<<20), []byte(`{"hostname":"h"}`)...))
 	})
-	fakeRclone(t, "cat "+path)
+	fakeRclone(t, "cat "+shellQuote(path))
 	done := make(chan error, 1)
 	go func() {
 		_, err := inspectRcloneBundleManifest(context.Background(), "remote:x.bundle.tar", quietLogger())
@@ -403,7 +428,7 @@ func TestBundleReadersRefuseASmallSparseOrNonRegularEntryBeforeTheManifest(t *te
 			if _, err := inspectBundleManifest(path); !errors.Is(err, errBundleEntryNotPlain) {
 				t.Fatalf("inspectBundleManifest err = %v", err)
 			}
-			fakeRclone(t, "exec cat "+path)
+			fakeRclone(t, "exec cat "+shellQuote(path))
 			start := time.Now()
 			if _, err := inspectRcloneBundleManifest(context.Background(), "remote:x.bundle.tar", quietLogger()); !errors.Is(err, errBundleEntryNotPlain) {
 				t.Fatalf("inspectRcloneBundleManifest err = %v", err)
