@@ -1997,6 +1997,14 @@ which re-runs the interactive setup over the existing `backup.env`.
 
 ---
 
+**Issue: "unsafe paths in the backup, nothing restored"**
+
+**Cause**: The archive holds entries that would be written outside their own folder. ProxSave never creates them.
+
+**Solution**: The system was not changed. Restore another backup, and check who can write to the storage that holds this one.
+
+---
+
 ### Decryption Issues
 
 **Issue: "Provided key or passphrase does not match this archive."**
