@@ -3,6 +3,8 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -1757,9 +1759,48 @@ func truncateRcloneOutput(out []byte) []byte {
 	return append([]byte("...(truncated)...\n"), out[len(out)-maxTail:]...)
 }
 
-// rcloneCopy executes rclone copy command
+// rcloneCopy executes rclone copy command. With CLOUD_REMOTE a local directory every upload
+// goes to a random ".tmp-" name in the destination folder and is renamed over the final name
+// (safefs.Rename, bounded): rclone writes through a symlink planted at the final name, a
+// rename replaces it. The temp is removed when the upload or the rename fails. A real
+// remote gets the argv it always got.
 func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile string) error {
-	args := c.buildRcloneUploadArgs(localFile, remoteFile)
+	if c.localDir == "" || !path.IsAbs(remoteFile) {
+		return c.runRcloneCopy(ctx, localFile, remoteFile, remoteFile)
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	temp := path.Join(path.Dir(remoteFile), ".tmp-"+hex.EncodeToString(rnd[:]))
+	if err := c.runRcloneCopy(ctx, localFile, temp, remoteFile); err != nil {
+		c.removeUploadTemp(ctx, temp)
+		return err
+	}
+	if err := safefs.Rename(ctx, temp, remoteFile, c.fsIoTimeout()); err != nil {
+		c.removeUploadTemp(ctx, temp)
+		c.logger.Debug("Cloud Storage: upload - renaming the temp over %s failed: %v", remoteFile, err)
+		return &rcloneCommandError{
+			msg:   fmt.Sprintf("rclone copy failed: %v", err),
+			short: safefs.SystemErrorText(err),
+			err:   err,
+		}
+	}
+	return nil
+}
+
+// removeUploadTemp removes the temp of a local-form upload, best effort and bounded, even
+// when the upload's own context is already done.
+func (c *CloudStorage) removeUploadTemp(ctx context.Context, temp string) {
+	if err := safefs.Remove(context.WithoutCancel(ctx), temp, c.fsIoTimeout()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.logger.Debug("Cloud Storage: upload - could not remove the temp %s: %v", temp, err)
+	}
+}
+
+// runRcloneCopy runs one rclone copyto of localFile to target. shown is the name the
+// operator knows the destination by: the target's own name is replaced by it in the output.
+func (c *CloudStorage) runRcloneCopy(ctx context.Context, localFile, target, shown string) error {
+	args := c.buildRcloneUploadArgs(localFile, target)
 
 	c.logger.Debug("Running: %s", strings.Join(args, " "))
 
@@ -1771,10 +1812,13 @@ func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile str
 		}
 		// Masked before the cut: the kept tail can start inside an RCLONE_FLAGS value
 		// echoed by rclone -vv, and the logger would not recognise the rest of it.
-		transcript := []byte(logging.RedactSecrets(string(output.transcript()), c.flagSecrets...))
+		transcript := logging.RedactSecrets(string(output.transcript()), c.flagSecrets...)
+		if target != shown {
+			transcript = strings.ReplaceAll(transcript, target, shown)
+		}
 		return &rcloneCommandError{
-			msg:   fmt.Sprintf("rclone copy failed: %v: %s", err, strings.TrimSpace(string(truncateRcloneOutput(transcript)))),
-			short: rcloneCause(string(transcript), err),
+			msg:   fmt.Sprintf("rclone copy failed: %v: %s", err, strings.TrimSpace(string(truncateRcloneOutput([]byte(transcript))))),
+			short: rcloneCause(transcript, err),
 			err:   err,
 		}
 	}

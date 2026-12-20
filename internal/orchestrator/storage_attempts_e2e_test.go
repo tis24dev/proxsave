@@ -41,6 +41,7 @@ func fakeRcloneOnPath(t *testing.T, script string) *[]time.Duration {
 }
 
 // visibleLines are the lines an operator sees (no DEBUG), without timestamps.
+var uploadTempRe = regexp.MustCompile(`\.tmp-[0-9a-f]{16}`)
 var privateLogDirRe = regexp.MustCompile(`\S*/proxsave-log-\d+/`)
 
 func visibleLines(out string) []string {
@@ -309,8 +310,10 @@ func TestDispatchLogFileCloudLocalDirectory(t *testing.T) {
 	// rclone takes a path, so it is handed a private copy of the log in a random
 	// directory (same base name), not the log's own name.
 	recorded := privateLogDirRe.ReplaceAllString(strings.TrimSpace(string(data)), filepath.Dir(src)+"/")
+	// The upload goes to a random ".tmp-" name in the destination folder and is renamed.
+	recorded = uploadTempRe.ReplaceAllString(recorded, ".tmp-<rand>")
 	requireExactLines(t, strings.Split(recorded, "\n"),
-		"copyto "+src+" "+dest,
+		"copyto "+src+" "+filepath.Dir(dest)+"/.tmp-<rand>",
 		"lsl "+dest,
 	)
 	// The log gets the mode the Secondary log copy creates (0640), not rclone's 0644.
@@ -462,10 +465,11 @@ func TestCloudBlockLocalDirectoryNotCreated(t *testing.T) {
 // Step [8], local directory: a log whose mode cannot be set is there anyway:
 // "  Permissions failed: <log>: <cause>" and "⚠ Log copied to cloud, permissions not set".
 func TestDispatchLogFileCloudLocalLogPermissionsFailed(t *testing.T) {
-	// copyto creates the directory but leaves no file, so the chmod after it fails.
+	// copyto leaves a dangling symlink where the file belongs (the upload is renamed into
+	// place), so the chmod after it fails.
 	fakeRcloneOnPath(t, "#!/bin/sh\n"+
 		"case \"$1\" in\n"+
-		"copyto) mkdir -p -m 0755 \"$(dirname \"$3\")\";;\n"+
+		"copyto) mkdir -p -m 0755 \"$(dirname \"$3\")\" && ln -s /nonexistent/target \"$3\";;\n"+
 		"lsl) echo \"        7 2026-10-03 10:00:00.000000000 $(basename \"$2\")\";;\n"+
 		"esac\n")
 	root := filepath.Join(t.TempDir(), "cloud")
@@ -483,7 +487,7 @@ func TestDispatchLogFileCloudLocalLogPermissionsFailed(t *testing.T) {
 	requireExactLines(t, visibleLines(buf.String()),
 		"INFO     Dispatching log file: "+filepath.Base(src),
 		"INFO     Cloud: "+dest,
-		"INFO       Permissions failed: "+filepath.Base(src)+": no such file or directory",
+		"INFO       Permissions failed: "+filepath.Base(src)+": too many levels of symbolic links",
 		"WARNING  ⚠ Log copied to cloud, permissions not set",
 	)
 	// The log directory rclone created keeps its 0755, like the Secondary log directory.
