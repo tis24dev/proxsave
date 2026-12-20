@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,15 +57,28 @@ func registerNotificationSecrets(logger *logging.Logger, cfg *config.Config) {
 			logger.RegisterSecret(ep.Auth.Secret)
 			logger.RegisterSecret(ep.Auth.Pass)
 			// Custom header values are credentials whatever the header is called: the
-			// whole value and each word of it ("Bearer <token>") are masked everywhere.
+			// whole value, and what follows a known auth scheme, are masked everywhere.
+			// Single words are not: "Bearer" or "production" must stay readable.
 			for _, value := range ep.Headers {
 				logger.RegisterSecret(value)
-				for word := range strings.FieldsSeq(value) {
-					logger.RegisterSecret(word)
-				}
+				logger.RegisterSecret(afterAuthScheme(value))
 			}
 		}
 	}
+}
+
+// authSchemes are the credential schemes a header value may start with.
+var authSchemes = []string{"bearer", "basic", "token", "digest", "apikey"}
+
+// afterAuthScheme returns what follows a leading auth scheme and a space in v
+// (case-insensitive), or "" when v does not start with one.
+func afterAuthScheme(v string) string {
+	v = strings.TrimSpace(v)
+	scheme, rest, ok := strings.Cut(v, " ")
+	if !ok || !slices.Contains(authSchemes, strings.ToLower(scheme)) {
+		return ""
+	}
+	return strings.TrimSpace(rest)
 }
 
 // registerURLComponentSecrets registers the parts of a webhook URL that can be the
