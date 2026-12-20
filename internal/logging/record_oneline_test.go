@@ -1,0 +1,178 @@
+package logging
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tis24dev/proxsave/internal/types"
+)
+
+func newFileLogger(t *testing.T) (*Logger, *bytes.Buffer, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "run.log")
+	var out bytes.Buffer
+	l := New(types.LogLevelDebug, false)
+	l.SetOutput(&out)
+	if err := l.OpenLogFile(path); err != nil {
+		t.Fatal(err)
+	}
+	return l, &out, path
+}
+
+func readLines(t *testing.T, l *Logger, path string) []string {
+	t.Helper()
+	_ = l.CloseLogFile()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+// A value with a line feed must stay inside its own record: no second physical line,
+// no forged record, and the counters equal what the file shows.
+func TestRecordIsOnePhysicalLine(t *testing.T) {
+	l, out, path := newFileLogger(t)
+	forged := "host.x\n[2026-01-01 00:00:00] ERROR    forged"
+	l.Warning("named %s not rotated", forged)
+	l.Info("crlf %s", "a\r\nb\rc\nd")
+	lines := readLines(t, l, path)
+	if len(lines) != 2 {
+		t.Fatalf("file has %d lines, want 2: %q", len(lines), lines)
+	}
+	if !strings.HasSuffix(lines[0], "named host.x | [2026-01-01 00:00:00] ERROR    forged not rotated") {
+		t.Fatalf("line 0 = %q", lines[0])
+	}
+	if !strings.HasSuffix(lines[1], "crlf a | b | c | d") {
+		t.Fatalf("line 1 = %q", lines[1])
+	}
+	if got := strings.Count(out.String(), "\n"); got != 2 {
+		t.Fatalf("console has %d lines, want 2: %q", got, out.String())
+	}
+	if l.ErrorCount() != 0 || l.WarningCount() != 1 {
+		t.Fatalf("counters err=%d warn=%d", l.ErrorCount(), l.WarningCount())
+	}
+	for _, issue := range l.IssueLines() {
+		if strings.ContainsAny(issue, "\r\n") {
+			t.Fatalf("issue line has a line break: %q", issue)
+		}
+	}
+}
+
+func TestRecordLeadingTrailingAndBlankBreaks(t *testing.T) {
+	l, _, path := newFileLogger(t)
+	l.Info("\n\nstart\n\n\nmid\r\n\r\nend\n\n")
+	l.Info("")
+	lines := readLines(t, l, path)
+	if len(lines) != 2 {
+		t.Fatalf("lines = %q", lines)
+	}
+	if !strings.HasSuffix(lines[0], "INFO     start | mid | end") {
+		t.Fatalf("line 0 = %q", lines[0])
+	}
+	if !strings.HasSuffix(lines[1], "INFO     ") {
+		t.Fatalf("empty message line = %q", lines[1])
+	}
+}
+
+func TestRecordStripsTerminalControls(t *testing.T) {
+	l, out, path := newFileLogger(t)
+	nasty := "a\x1b[31mred\x1b[0m\x1b]0;title\x07\x1bPdcs\x1b\\b\x00\x07\x7f\u009b\u202eevil\u200b\u2066x\tkeep"
+	l.Warning("name %s", nasty)
+	lines := readLines(t, l, path)
+	want := "name aredbevilx\tkeep"
+	if !strings.HasSuffix(lines[0], want) {
+		t.Fatalf("file line = %q, want suffix %q", lines[0], want)
+	}
+	if strings.ContainsAny(out.String(), "\x1b\x07\x00\x7f\u009b\u202e") {
+		t.Fatalf("console kept a control: %q", out.String())
+	}
+}
+
+func TestRecordKeepsOwnColoursAndSymbols(t *testing.T) {
+	var out bytes.Buffer
+	l := New(types.LogLevelInfo, true)
+	l.SetOutput(&out)
+	l.Info("✓ done ⚠ careful")
+	if !strings.Contains(out.String(), "\033[32mINFO    \033[0m ✓ done ⚠ careful\n") {
+		t.Fatalf("console = %q", out.String())
+	}
+}
+
+func TestRecordSecretWithLineFeedStillMasked(t *testing.T) {
+	l, out, path := newFileLogger(t)
+	l.RegisterSecret("line1-secret\nline2-secret")
+	l.Info("leak %s end", "line1-secret\nline2-secret")
+	lines := readLines(t, l, path)
+	if strings.Contains(lines[0], "line1-secret") || strings.Contains(lines[0], "line2-secret") ||
+		strings.Contains(out.String(), "line2-secret") {
+		t.Fatalf("secret leaked: file %q console %q", lines[0], out.String())
+	}
+}
+
+func TestAppendRawIsOneLine(t *testing.T) {
+	l, _, path := newFileLogger(t)
+	var mirror bytes.Buffer
+	l.SetMirror(&mirror)
+	l.AppendRaw("banner\n[2026-01-01 00:00:00] ERROR    forged\x1b[2J")
+	lines := readLines(t, l, path)
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], "banner | [2026-01-01 00:00:00] ERROR    forged") {
+		t.Fatalf("lines = %q", lines)
+	}
+	if strings.Count(mirror.String(), "\n") != 1 || strings.Contains(mirror.String(), "\x1b[2J") {
+		t.Fatalf("mirror = %q", mirror.String())
+	}
+}
+
+func TestMirrorOfEmitIsOneLine(t *testing.T) {
+	var out, mirror bytes.Buffer
+	l := New(types.LogLevelInfo, false)
+	l.SetOutput(&out)
+	l.SetMirror(&mirror)
+	l.Info("x\ny\x1b[2J")
+	if mirror.String() != out.String() || strings.Count(mirror.String(), "\n") != 1 || strings.Contains(mirror.String(), "\x1b") {
+		t.Fatalf("mirror %q console %q", mirror.String(), out.String())
+	}
+}
+
+func TestFormatConsoleLogLineIsOneLine(t *testing.T) {
+	got := FormatConsoleLogLine("ts", types.LogLevelWarning, "a\nb\x1b[2J", false)
+	if got != "[ts] WARNING  a | b\n" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestBootstrapFlushIsOneLine(t *testing.T) {
+	b := NewBootstrapLogger()
+	b.SetConsoleQuiet(true)
+	b.Warning("w %s", "a\n[ts] ERROR    forged")
+	b.Println("raw\nsecond")
+	l, _, path := newFileLogger(t)
+	b.Flush(l)
+	lines := readLines(t, l, path)
+	if len(lines) != 2 {
+		t.Fatalf("lines = %q", lines)
+	}
+	if l.ErrorCount() != 0 {
+		t.Fatalf("forged error counted")
+	}
+}
+
+func BenchmarkEmitFile100k(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "run.log")
+	l := New(types.LogLevelInfo, false)
+	l.SetOutput(&bytes.Buffer{})
+	if err := l.OpenLogFile(path); err != nil {
+		b.Fatal(err)
+	}
+	defer l.CloseLogFile()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := range 100000 {
+			l.Info("backup file %d stored in /var/backups/pve/dump-%d.tar.zst ok", j, j)
+		}
+	}
+}

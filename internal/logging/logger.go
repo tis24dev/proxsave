@@ -432,6 +432,7 @@ func assembleConsoleLine(timestamp, colorCode, levelStr, resetCode, message stri
 // BootstrapLogger print early semantic lines with the same prefix as the main
 // Logger, so the console format stays consistent across the whole run.
 func FormatConsoleLogLine(timestamp string, level types.LogLevel, message string, useColor bool) string {
+	message = oneLineRecord(message)
 	var colorCode, resetCode string
 	if useColor {
 		resetCode = "\033[0m"
@@ -507,6 +508,9 @@ func (l *Logger) emit(level types.LogLevel, label string, colorOverride string, 
 		// the issue summary (the log is shipped off-host to secondary/cloud).
 		message = applySecretForms(message, l.secrets)
 	}
+	// One record is one physical line: after the masking (a secret may span lines),
+	// so file, console, mirror and issue summary all carry the same single line.
+	message = oneLineRecord(message)
 
 	var colorCode string
 	var resetCode string
@@ -727,6 +731,10 @@ func (l *Logger) Critical(format string, args ...any) {
 func (l *Logger) AppendRaw(message string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if len(l.secrets) > 0 {
+		message = applySecretForms(message, l.secrets)
+	}
+	message = oneLineRecord(message)
 	timestamp := time.Now().Format(l.timeFormat)
 	// Mirror the raw line to the COLORED tap as an INFO-level line (the same shape
 	// the file records it, and the same color logWithLabel gives Info), so a

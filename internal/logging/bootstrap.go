@@ -160,7 +160,7 @@ func (b *BootstrapLogger) Println(message string) {
 		return
 	}
 	if !b.consoleQuietEnabled() {
-		fmt.Println(message)
+		fmt.Println(oneLineRecord(message))
 	}
 	b.mirrorLog(types.LogLevelInfo, message)
 	b.recordRaw(message)
@@ -183,7 +183,7 @@ func (b *BootstrapLogger) Printf(format string, args ...any) {
 	}
 	msg := fmt.Sprintf(format, args...)
 	if !b.consoleQuietEnabled() {
-		fmt.Println(msg)
+		fmt.Println(oneLineRecord(msg))
 	}
 	b.mirrorLog(types.LogLevelInfo, msg)
 	b.recordRaw(msg)
