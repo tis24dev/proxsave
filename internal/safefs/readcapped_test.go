@@ -68,3 +68,43 @@ func TestReadRegularCappedRefusals(t *testing.T) {
 		t.Fatal("blocked on a FIFO")
 	}
 }
+
+func TestOpenRegularUnderRootRefusals(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good")
+	if err := os.WriteFile(good, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenRegularUnderRoot(good, os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if f.Name() != good {
+		t.Fatalf("name = %q", f.Name())
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink("good", link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenRegularUnderRoot(link, os.O_RDONLY, 0); !errors.Is(err, ErrNotRegular) {
+		t.Fatalf("a relative symlink in the same directory: %v", err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skip(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := OpenRegularUnderRoot(fifo, os.O_RDONLY, 0); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrNotRegular) {
+			t.Fatalf("fifo: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked on a FIFO")
+	}
+	if _, err := OpenRegularUnderRoot(filepath.Join(dir, "missing"), os.O_RDONLY, 0); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing: %v", err)
+	}
+}

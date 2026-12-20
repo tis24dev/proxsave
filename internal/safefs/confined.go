@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // maxSymlinkHops caps the symlink chain length ReadFileInRoot will follow,
@@ -34,6 +35,33 @@ func OpenFileUnderRoot(path string, flag int, perm os.FileMode) (*os.File, error
 	}
 	defer func() { _ = root.Close() }()
 	return root.OpenFile(filepath.Base(path), flag, perm)
+}
+
+// OpenRegularUnderRoot is OpenFileUnderRoot for a file another host can write to: the
+// confinement of the parent directory is the same, and the final component is also
+// opened as OpenRegular does it (never followed, never a blocking open), so a symlink
+// or a FIFO is refused with ErrNotRegular.
+func OpenRegularUnderRoot(path string, flag int, perm os.FileMode) (*os.File, error) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	base := filepath.Base(path)
+	return OpenRegularVia(func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		if name == path {
+			// os.Root follows a symlink that stays inside the directory; this open
+			// does not. A swap between this check and the open can only land on
+			// something inside the directory, and the type check of OpenRegularVia
+			// still applies to what was opened.
+			if fi, lerr := root.Lstat(base); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ELOOP}
+			}
+			return root.OpenFile(base, flag, perm)
+		}
+		// The /proc/self/fd path of the entry already held by the lease wait.
+		return os.OpenFile(name, flag, perm)
+	}, path, flag, perm)
 }
 
 // ReadFileUnderRoot reads the whole file at path through an *os.Root on its parent

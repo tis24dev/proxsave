@@ -18,6 +18,8 @@ import (
 type LocalStorage struct {
 	config *config.Config
 	logger *logging.Logger
+	// reads stops the manifest reads of this location after the first abandoned one.
+	reads readGate
 	// hostname is this machine's name, resolved once at construction: retention
 	// only prunes backups this host owns.
 	hostname string
@@ -265,6 +267,13 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 			continue
 		}
 
+		// A FIFO, a device or a socket under a backup name (or a symlink to one) is
+		// planted: never listed and never opened.
+		if info, statErr := safefs.Stat(ctx, match, timeout); statErr == nil && plantedBackupName(info.Mode()) {
+			l.logger.Debug("Local storage: %s is a FIFO, device or socket, not listed as a backup", filepath.Base(match))
+			continue
+		}
+
 		// When bundling is enabled, skip standalone files that have a corresponding bundle
 		if l.config != nil && l.config.BundleAssociatedFiles {
 			if !strings.HasSuffix(match, ".bundle.tar") {
@@ -318,13 +327,19 @@ func (l *LocalStorage) loadMetadata(ctx context.Context, backupFile string) (*ty
 
 	timeout := fsIoTimeout(l.config)
 
+	if !l.reads.open() {
+		return nil, errReadsStopped
+	}
+
 	// If file IS a bundle → read metadata from INSIDE the bundle. Bounded as a unit
 	// so a dead/stale mount cannot wedge the open or the bundle (tar) read.
 	if isBundle {
 		l.logger.Debug("Local storage: reading metadata from inside bundle %s", backupFile)
-		return safefs.Run(ctx, "local-bundle-meta", backupFile, timeout, func() (*types.BackupMetadata, error) {
+		metadata, err := safefs.Run(ctx, "local-bundle-meta", backupFile, timeout, func() (*types.BackupMetadata, error) {
 			return l.loadMetadataFromBundle(ctx, backupFile)
 		})
+		l.reads.note(err)
+		return metadata, err
 	}
 
 	// If file is NOT a bundle → read metadata from OUTSIDE (sidecar .metadata file)
@@ -336,8 +351,9 @@ func (l *LocalStorage) loadMetadata(ctx context.Context, backupFile string) (*ty
 	}
 
 	manifest, err := safefs.Run(ctx, "local-loadmanifest", metadataFile, timeout, func() (*backup.Manifest, error) {
-		return backup.LoadManifest(metadataFile)
+		return loadSidecarManifest(metadataFile)
 	})
+	l.reads.note(err)
 	if err != nil {
 		return nil, err
 	}

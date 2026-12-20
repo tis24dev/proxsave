@@ -774,11 +774,15 @@ func adoptionRefusal(meta *types.BackupMetadata, id retentionIdentity) string {
 // Best-effort by design: an empty result means "cannot attribute", which
 // backupBelongsToHost then treats as not-ours. Bounded through safefs so a dead or
 // stale secondary mount cannot wedge the retention pass.
-func manifestOwnerFromLocalArchive(ctx context.Context, archivePath string, timeout time.Duration) (hostname, serverID string) {
+func manifestOwnerFromLocalArchive(ctx context.Context, archivePath string, timeout time.Duration, gate *readGate) (hostname, serverID string) {
+	if !gate.open() {
+		return "", ""
+	}
 	if strings.HasSuffix(archivePath, bundleSuffix) {
 		manifest, err := safefs.Run(ctx, "bundle-manifest-host", archivePath, timeout, func() (*backup.Manifest, error) {
 			return manifestFromBundle(archivePath)
 		})
+		gate.note(err)
 		if err != nil || manifest == nil {
 			return "", ""
 		}
@@ -790,8 +794,9 @@ func manifestOwnerFromLocalArchive(ctx context.Context, archivePath string, time
 		return "", ""
 	}
 	manifest, err := safefs.Run(ctx, "manifest-host", metadataFile, timeout, func() (*backup.Manifest, error) {
-		return backup.LoadManifest(metadataFile)
+		return loadSidecarManifest(metadataFile)
 	})
+	gate.note(err)
 	if err != nil || manifest == nil {
 		return "", ""
 	}
@@ -808,7 +813,7 @@ func manifestOwnerFromLocalArchive(ctx context.Context, archivePath string, time
 // the parent directory is already a precondition here, since that is where the
 // listing came from.
 func manifestFromBundle(bundlePath string) (*backup.Manifest, error) {
-	file, err := safefs.OpenFileUnderRoot(bundlePath, os.O_RDONLY, 0)
+	file, err := safefs.OpenRegularUnderRoot(bundlePath, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}

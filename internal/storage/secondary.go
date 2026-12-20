@@ -38,7 +38,9 @@ type SecondaryStorage struct {
 	basePath   string
 	fsDetector *FilesystemDetector
 	fsInfo     *FilesystemInfo
-	lastRet    RetentionSummary
+	// reads stops the manifest reads of this location after the first abandoned one.
+	reads   readGate
+	lastRet RetentionSummary
 	// thisRunArchive is the base name of the archive the last Store was handed. See
 	// LocalStorage.thisRunArchive.
 	thisRunArchive string
@@ -615,6 +617,13 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 			continue
 		}
 
+		// A FIFO, a device or a socket under a backup name (or a symlink to one) is
+		// planted: never listed and never opened.
+		if plantedBackupName(stat.Mode()) {
+			s.logger.Debug("Secondary storage: %s is a FIFO, device or socket, not listed as a backup", filepath.Base(match))
+			continue
+		}
+
 		backups = append(backups, &types.BackupMetadata{
 			BackupFile: match,
 			Timestamp:  stat.ModTime(),
@@ -837,7 +846,7 @@ func (s *SecondaryStorage) resolveRetentionOwners(ctx context.Context, backups [
 		if b == nil {
 			continue
 		}
-		hostname, serverID := manifestOwnerFromLocalArchive(ctx, b.BackupFile, timeout)
+		hostname, serverID := manifestOwnerFromLocalArchive(ctx, b.BackupFile, timeout, &s.reads)
 		if strings.TrimSpace(b.Hostname) == "" {
 			b.Hostname = hostname
 		}

@@ -931,7 +931,7 @@ func (c *Collector) safeCopyFile(ctx context.Context, src, dest, description str
 		return nil
 	}
 
-	err = c.copyRegularFile(src, dest, description, info)
+	err = c.copyRegularFile(ctx, src, dest, description, info)
 	c.recordSystemManifestEntry(dest, manifestEntryFromResult(err, info.Size()))
 	return err
 }
@@ -1048,13 +1048,17 @@ func (c *Collector) removeExistingSymlinkDestination(dest string) error {
 	return nil
 }
 
-func (c *Collector) copyRegularFile(src, dest, description string, info os.FileInfo) (err error) {
+func (c *Collector) copyRegularFile(ctx context.Context, src, dest, description string, info os.FileInfo) (err error) {
 	if err := c.prepareCopyDestination(src, dest); err != nil {
 		c.incFilesFailed()
 		return err
 	}
 
-	srcFile, err := osOpen(src)
+	// The open may wait for a lease to break: bounded by FS_IO_TIMEOUT and by ctx.
+	open := osOpen // read here: an abandoned worker must not read the variable later
+	srcFile, err := safefs.Run(ctx, "open copy source", src, c.fsIoTimeout(), func() (*os.File, error) {
+		return open(src)
+	})
 	if err != nil {
 		c.incFilesFailed()
 		return fmt.Errorf("failed to open %s: %w", src, err)
