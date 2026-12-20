@@ -280,3 +280,29 @@ func TestCloudRetentionOrphanLogEndedByTheBudgetIsNotAFailure(t *testing.T) {
 		t.Fatalf("notDeleted = %d, log:\n%s", res.notDeleted, logs.String())
 	}
 }
+
+// The budget running out on the last orphan log, with nothing after it, is a stop too:
+// the INFO line says so once and the pass is not an error.
+func TestCloudRetentionBudgetEndingOnTheLastOrphanLogIsReported(t *testing.T) {
+	cfg := &config.Config{RcloneTimeoutOperation: 1, CloudBatchSize: 100, CloudLogPath: "remote:logs"}
+	e := newBudgetEnv(t, cfg, 3, 0)
+	inner := e.cs.execCommand
+	e.cs.execCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "lsf":
+			return []byte("backup-node-20241001-010000.log\n"), nil
+		case "deletefile":
+			if strings.HasSuffix(args[len(args)-1], ".log") {
+				<-ctx.Done() // the only orphan log: the budget ends while it is removed
+				return nil, errors.New("signal: terminated")
+			}
+		}
+		return inner(ctx, name, args...)
+	}
+	if _, err := e.cs.ApplyRetention(context.Background(), RetentionConfig{Policy: "simple", MaxBackups: 3}); err != nil {
+		t.Fatalf("ApplyRetention: %v", err)
+	}
+	if n := e.stopLines(); n != 1 {
+		t.Fatalf("stop lines = %d, want 1:\n%s", n, e.logs.String())
+	}
+}

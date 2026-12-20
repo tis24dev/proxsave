@@ -2920,7 +2920,7 @@ func (c *CloudStorage) pruneOrphanLogs(ctx context.Context, backups []*types.Bac
 		remove: c.deleteLogObject,
 	}, backups, c.retTally.removed)
 	mergeOrphanLogs(&c.lastRet, &c.retTally, res)
-	if res.stopped != nil && retentionBudgetSpent(ctx) {
+	if retentionBudgetSpent(ctx) && (res.stopped != nil || res.notDeleted > 0) {
 		// The budget of the pass ran out here: not an error, the rest is for the next backup.
 		c.noteBudgetStop()
 		return nil
