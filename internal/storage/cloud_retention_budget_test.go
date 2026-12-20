@@ -117,17 +117,32 @@ func TestCloudRetentionPassWithoutALimitIsUnchanged(t *testing.T) {
 	}
 }
 
-// A deadline the run already has is the one that applies: no second budget is armed on top.
-func TestCloudRetentionPassKeepsTheRunDeadline(t *testing.T) {
+// The pass budget applies under a run deadline too (the daemon's MAX_RUN_DURATION): the
+// earlier of the two wins. A budget shorter than the deadline is the approved stop.
+func TestCloudRetentionPassBudgetAppliesUnderARunDeadline(t *testing.T) {
 	e := newBudgetEnv(t, &config.Config{RcloneTimeoutOperation: 1, CloudBatchSize: 100}, 6, 400*time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 	deleted, err := e.cs.ApplyRetention(ctx, RetentionConfig{Policy: "simple", MaxBackups: 1})
-	if err != nil || deleted != 5 {
-		t.Fatalf("deleted %d, err %v; the run deadline governs", deleted, err)
+	if err != nil || deleted < 1 || deleted >= 5 {
+		t.Fatalf("deleted %d, err %v; the budget must stop the pass", deleted, err)
+	}
+	if e.stopLines() != 1 {
+		t.Fatalf("stop lines = %d", e.stopLines())
+	}
+}
+
+// A run deadline earlier than the budget ends the pass as before: an error, no stop line.
+func TestCloudRetentionRunDeadlineEarlierThanTheBudgetKeepsItsBehaviour(t *testing.T) {
+	e := newBudgetEnv(t, &config.Config{RcloneTimeoutOperation: 60, CloudBatchSize: 100}, 6, 400*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	_, err := e.cs.ApplyRetention(ctx, RetentionConfig{Policy: "simple", MaxBackups: 1})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the run deadline", err)
 	}
 	if e.stopLines() != 0 {
-		t.Fatal("unexpected stop line")
+		t.Fatal("the run deadline is not the budget")
 	}
 }
 

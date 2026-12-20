@@ -2830,10 +2830,11 @@ var errRetentionBudget = errors.New("retention pass budget used")
 // retentionPassContext bounds the whole deletion work of one cloud retention pass by ONE
 // budget of RCLONE_TIMEOUT_OPERATION. Before it, every archive got a fresh budget of its
 // own (boundManagementCtx), so the pass lasted as long as the remote had entries to
-// delete, with the backup lock held. 0 is no pass budget, as it is no upload limit; a
-// context that already has a deadline keeps it, and the calls inside share it.
+// delete, with the backup lock held. 0 is no pass budget, as it is no upload limit.
+// Under a run deadline (the daemon's MAX_RUN_DURATION) the earlier of the two wins, and
+// only the budget running out is a stop that is not an error.
 func (c *CloudStorage) retentionPassContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if _, ok := ctx.Deadline(); ok || c.config == nil || c.config.RcloneTimeoutOperation <= 0 {
+	if c.config == nil || c.config.RcloneTimeoutOperation <= 0 {
 		return ctx, func() {}
 	}
 	return context.WithTimeoutCause(ctx, time.Duration(c.config.RcloneTimeoutOperation)*time.Second, errRetentionBudget)
