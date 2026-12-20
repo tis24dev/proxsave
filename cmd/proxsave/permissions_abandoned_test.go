@@ -17,7 +17,11 @@ func TestApplyBackupPermissionsReclaimsADescriptorResolvedAfterTheTimeout(t *tes
 	usr, grp := currentUserGroup(t)
 	base := t.TempDir()
 	park := make(chan struct{})
-	finished := make(chan int, 1)
+	type resolved struct {
+		fd     int
+		target string
+	}
+	finished := make(chan resolved, 1)
 	prev := resolveHeld
 	t.Cleanup(func() { resolveHeld = prev })
 	resolveHeld = func(dir string) (*safefs.HeldDir, error) {
@@ -25,10 +29,18 @@ func TestApplyBackupPermissionsReclaimsADescriptorResolvedAfterTheTimeout(t *tes
 		h, err := prev(dir)
 		if err != nil {
 			t.Error(err)
-			finished <- -1
+			finished <- resolved{fd: -1}
 			return nil, err
 		}
-		finished <- h.Fd()
+		// Read while h is alive: once it is abandoned its finalizer may close the
+		// descriptor at any time, before the test looks at it.
+		target, err := os.Readlink(safefs.ProcFdPath(uintptr(h.Fd())))
+		if err != nil {
+			t.Error(err)
+			finished <- resolved{fd: -1}
+			return h, nil
+		}
+		finished <- resolved{fd: h.Fd(), target: target}
 		return h, nil
 	}
 	cfg := &config.Config{BackupUser: usr, BackupGroup: grp, BackupPath: base, FsIoTimeoutSeconds: 1}
@@ -44,14 +56,11 @@ func TestApplyBackupPermissionsReclaimsADescriptorResolvedAfterTheTimeout(t *tes
 		t.Fatal("the pass hung on a resolution that never returned")
 	}
 	close(park)
-	fd := <-finished
-	if fd < 0 {
+	got := <-finished
+	if got.fd < 0 {
 		return
 	}
-	target, err := os.Readlink(safefs.ProcFdPath(uintptr(fd)))
-	if err != nil {
-		t.Fatalf("readlink: %v", err)
-	}
+	fd, target := got.fd, got.target
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		runtime.GC()
