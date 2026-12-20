@@ -12,6 +12,8 @@ import (
 	"github.com/tis24dev/proxsave/internal/config"
 	"github.com/tis24dev/proxsave/internal/input"
 	"github.com/tis24dev/proxsave/internal/logging"
+	"github.com/tis24dev/proxsave/internal/types"
+	"github.com/tis24dev/proxsave/internal/ui/components"
 )
 
 var prepareRestoreBundleFunc = prepareRestoreBundleWithUI
@@ -30,8 +32,11 @@ func fallbackRestoreDecisionInfoFromManifest(manifest *backup.Manifest) *Restore
 }
 
 func prepareRestoreBundleWithUI(ctx context.Context, cfg *config.Config, logger *logging.Logger, version string, ui RestoreWorkflowUI) (*backupCandidate, *preparedBundle, error) {
-	candidate, err := selectBackupCandidateWithUI(ctx, ui, cfg, logger, "Restore", false)
+	candidate, scanned, err := selectBackupCandidateScanned(ctx, ui, cfg, logger, "Restore", false)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := confirmUnencryptedRestore(ctx, cfg, logger, ui, candidate, scanned); err != nil {
 		return nil, nil, err
 	}
 
@@ -40,6 +45,73 @@ func prepareRestoreBundleWithUI(ctx context.Context, cfg *config.Config, logger 
 		return nil, nil, err
 	}
 	return candidate, prepared, nil
+}
+
+// confirmUnencryptedRestore asks before anything of an unencrypted backup is staged,
+// on a host that encrypts its backups or whose other backups of the same host are
+// encrypted. The manifest, its checksums and the archive come from the same storage,
+// so anyone who can write there can place a plain bundle of their own; the question
+// is the only place the operator is told. One question at most.
+func confirmUnencryptedRestore(ctx context.Context, cfg *config.Config, logger *logging.Logger, ui RestoreWorkflowUI, candidate *backupCandidate, scanned []*backupCandidate) error {
+	manifest := candidateManifest(candidate)
+	if manifest == nil || statusFromManifest(manifest) == "encrypted" {
+		return nil
+	}
+	hostEncrypts := cfg != nil && cfg.EncryptArchive
+	host := components.SanitizeLine(formatBackupCandidateHostname(candidate))
+	peers := encryptedBackupsOfSameHost(candidate, scanned)
+	logging.DebugStep(logger, "restore", "Selected backup is not encrypted: ENCRYPT_ARCHIVE=%v, encrypted backups of host %q in the scanned list=%d", hostEncrypts, host, peers)
+
+	var firstLine string
+	switch {
+	case hostEncrypts:
+		firstLine = "This host encrypts its backups. The selected one is not encrypted."
+	case peers > 0:
+		firstLine = fmt.Sprintf("Other backups of %s are encrypted. The selected one is not.", host)
+	default:
+		return nil
+	}
+	message := firstLine + "\nIt may predate encryption, or it may not come from this host."
+	proceed, err := ui.ConfirmAction(ctx, "Unencrypted backup", message, "Restore anyway", "Cancel", 0, false)
+	if err != nil {
+		return err
+	}
+	if !proceed {
+		logging.DebugStep(logger, "restore", "Unencrypted backup refused by the operator")
+		return ErrRestoreAborted
+	}
+	logging.DebugStep(logger, "restore", "Unencrypted backup accepted by the operator")
+	return nil
+}
+
+// encryptedBackupsOfSameHost counts the encrypted backups in the list whose host is
+// the candidate's, by the repository's hostname rule: equal once spelling is
+// normalised, no fold of a long name to its first label, and a missing name or the
+// unresolved sentinel never names a host.
+func encryptedBackupsOfSameHost(candidate *backupCandidate, scanned []*backupCandidate) int {
+	want := sameHostKey(candidateManifest(candidate))
+	if want == "" {
+		return 0
+	}
+	n := 0
+	for _, c := range scanned {
+		m := candidateManifest(c)
+		if m != nil && statusFromManifest(m) == "encrypted" && sameHostKey(m) == want {
+			n++
+		}
+	}
+	return n
+}
+
+func sameHostKey(m *backup.Manifest) string {
+	if m == nil {
+		return ""
+	}
+	key := types.NormalizeHostname(m.Hostname)
+	if key == unresolvedRunHostname {
+		return ""
+	}
+	return key
 }
 
 func runRestoreWorkflowWithUI(ctx context.Context, cfg *config.Config, logger *logging.Logger, version string, ui RestoreWorkflowUI, runHostname string) (err error) {

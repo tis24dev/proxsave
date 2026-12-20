@@ -31,23 +31,30 @@ func isNilInterface(v any) bool {
 	}
 }
 
-func selectBackupCandidateWithUI(ctx context.Context, ui BackupSelectionUI, cfg *config.Config, logger *logging.Logger, screenTitle string, requireEncrypted bool) (candidate *backupCandidate, err error) {
+func selectBackupCandidateWithUI(ctx context.Context, ui BackupSelectionUI, cfg *config.Config, logger *logging.Logger, screenTitle string, requireEncrypted bool) (*backupCandidate, error) {
+	candidate, _, err := selectBackupCandidateScanned(ctx, ui, cfg, logger, screenTitle, requireEncrypted)
+	return candidate, err
+}
+
+// selectBackupCandidateScanned is selectBackupCandidateWithUI that also returns the
+// list the operator chose from, so the caller needs no second scan.
+func selectBackupCandidateScanned(ctx context.Context, ui BackupSelectionUI, cfg *config.Config, logger *logging.Logger, screenTitle string, requireEncrypted bool) (candidate *backupCandidate, scanned []*backupCandidate, err error) {
 	done := logging.DebugStart(logger, "select backup candidate (ui)", "requireEncrypted=%v", requireEncrypted)
 	defer func() { done(err) }()
 
 	if isNilInterface(ui) {
-		return nil, fmt.Errorf("backup selection UI not available")
+		return nil, nil, fmt.Errorf("backup selection UI not available")
 	}
 
 	pathOptions := buildDecryptPathOptions(cfg, logger)
 	if len(pathOptions) == 0 {
-		return nil, fmt.Errorf("no backup paths configured in backup.env")
+		return nil, nil, fmt.Errorf("no backup paths configured in backup.env")
 	}
 
 	for {
 		option, err := ui.SelectBackupSource(ctx, pathOptions)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		logger.Info("Scanning %s for backups...", option.Path)
@@ -77,14 +84,14 @@ func selectBackupCandidateWithUI(ctx context.Context, ui BackupSelectionUI, cfg 
 		if scanErr != nil {
 			logger.Warning("Failed to inspect %s: %v", option.Path, scanErr)
 			if statusErr := ui.ShowStatusResult(ctx, screenTitle, HealthcheckSetupLevelWarn, "SCAN FAILED", fmt.Sprintf("Failed to inspect %s: %v", option.Path, scanErr)); statusErr != nil {
-				return nil, statusErr
+				return nil, nil, statusErr
 			}
 			if option.IsRclone {
 				// For rclone remotes, persistent failures are unlikely to self-heal,
 				// so remove the option to avoid a broken loop.
 				pathOptions = removeDecryptPathOption(pathOptions, option)
 				if len(pathOptions) == 0 {
-					return nil, ErrDecryptNoBackups
+					return nil, nil, ErrDecryptNoBackups
 				}
 			}
 			continue
@@ -93,11 +100,11 @@ func selectBackupCandidateWithUI(ctx context.Context, ui BackupSelectionUI, cfg 
 		if len(candidates) == 0 {
 			logger.Warning("No backups found in %s", option.Path)
 			if statusErr := ui.ShowStatusResult(ctx, screenTitle, HealthcheckSetupLevelWarn, "NO BACKUPS FOUND", fmt.Sprintf("No backups found in %s.", option.Path)); statusErr != nil {
-				return nil, statusErr
+				return nil, nil, statusErr
 			}
 			pathOptions = removeDecryptPathOption(pathOptions, option)
 			if len(pathOptions) == 0 {
-				return nil, ErrDecryptNoBackups
+				return nil, nil, ErrDecryptNoBackups
 			}
 			continue
 		}
@@ -107,11 +114,11 @@ func selectBackupCandidateWithUI(ctx context.Context, ui BackupSelectionUI, cfg 
 			if len(encrypted) == 0 {
 				logger.Warning("No encrypted backups found in %s", option.Path)
 				if statusErr := ui.ShowStatusResult(ctx, screenTitle, HealthcheckSetupLevelWarn, "NO ENCRYPTED BACKUPS", fmt.Sprintf("No encrypted backups found in %s.", option.Path)); statusErr != nil {
-					return nil, statusErr
+					return nil, nil, statusErr
 				}
 				pathOptions = removeDecryptPathOption(pathOptions, option)
 				if len(pathOptions) == 0 {
-					return nil, ErrDecryptNoBackups
+					return nil, nil, ErrDecryptNoBackups
 				}
 				continue
 			}
@@ -120,9 +127,9 @@ func selectBackupCandidateWithUI(ctx context.Context, ui BackupSelectionUI, cfg 
 
 		candidate, err = ui.SelectBackupCandidate(ctx, candidates)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return candidate, nil
+		return candidate, candidates, nil
 	}
 }
 
