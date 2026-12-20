@@ -312,12 +312,12 @@ func revalidateExtractedLinks(opts restoreArchiveOptions, links extractedLinks, 
 	}
 	locations, unreadable := symlinksBelow(root)
 	for _, readErr := range unreadable {
-		below := root
+		below, cause := root, readErr
 		if pathErr, ok := errors.AsType[*fs.PathError](readErr); ok {
-			below = pathErr.Path
+			below, cause = pathErr.Path, pathErr.Err
 		}
 		opts.logger.Debug("Links below %s could not be listed, so they were not judged again: %v", below, readErr)
-		opts.logger.Warning("Failed to judge the links below %s: %v", below, readErr)
+		opts.logger.Warning("Failed to judge the links below %s: %v", below, cause)
 		stats.filesFailed++
 	}
 	for _, location := range locations {

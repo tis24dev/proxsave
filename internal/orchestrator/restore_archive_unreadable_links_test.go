@@ -24,6 +24,8 @@ func TestExtractStrict_UnreadableDirectoryWithEscapingLinkFailsClosed(t *testing
 		rpDir("./etc/"),
 		rpDir("./etc/open/"),
 		rpSym("./etc/open/ok", "../hosts"),
+		rpSym("./etc/open/esc", "b2/../../../secret"),
+		rpSym("./etc/open/b2", "."),
 		{name: "./etc/locked/", typ: tar.TypeDir, mode: 0o300},
 		rpSym("./etc/locked/l", "b/../../../secret"),
 		rpSym("./etc/locked/b", "."),
@@ -42,12 +44,15 @@ func TestExtractStrict_UnreadableDirectoryWithEscapingLinkFailsClosed(t *testing
 	if strings.Contains(buf.String(), "before creation") {
 		t.Fatalf("the fixture link was refused at creation, so the revalidation was not what failed:\n%s", buf.String())
 	}
-	if !strings.Contains(err.Error(), "1 entr(ies) failed") {
-		t.Fatalf("err=%v; want exactly the unjudged directory counted as failed", err)
+	if !strings.Contains(err.Error(), "2 entr(ies) failed") {
+		t.Fatalf("err=%v; want the unjudged directory and the escaping link counted as failed", err)
 	}
-	want := "Failed to judge the links below " + filepath.Join(stage, "etc/locked") + ": "
+	want := "WARNING  Failed to judge the links below " + filepath.Join(stage, "etc/locked") + ": permission denied\n"
 	if !strings.Contains(buf.String(), want) {
-		t.Fatalf("missing %q in:\n%s", want, buf.String())
+		t.Fatalf("missing the exact line %q in:\n%s", want, buf.String())
+	}
+	if _, lerr := os.Lstat(filepath.Join(stage, "etc/open/esc")); !os.IsNotExist(lerr) {
+		t.Fatalf("a link leading outside the stage under a readable directory was left: %v", lerr)
 	}
 	if _, lerr := os.Lstat(filepath.Join(stage, "etc/open/ok")); lerr != nil {
 		t.Fatalf("the readable part of the tree was not kept: %v", lerr)
