@@ -103,6 +103,15 @@ func OpenRegularAt(dir *os.File, name, path string, flag int, perm os.FileMode) 
 	}
 	fd, err := syscall.Openat(int(dir.Fd()), name, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
 	runtime.KeepAlive(dir) // dir's number is only good while dir is reachable
+	if errors.Is(err, syscall.EAGAIN) {
+		// A conflicting lease: wait for it to break on the inode held, never on the name.
+		held, herr := OpenHeldRegular(dir, name, path)
+		if herr != nil {
+			return nil, herr
+		}
+		defer func() { _ = held.Close() }()
+		return reopenHeld(held, path, flag)
+	}
 	if err != nil {
 		err = refusalCause(&os.PathError{Op: "open", Path: path, Err: err}, path, filepath.Join(dir.Name(), name))
 		return nil, err

@@ -340,3 +340,54 @@ func TestOpenRegularWaitsForALease(t *testing.T) {
 		t.Fatal("the open never returned")
 	}
 }
+
+// OpenRegularAt waits for a conflicting lease like OpenRegularVia does, and names the file path.
+func TestOpenRegularAtWaitsForALease(t *testing.T) {
+	dirPath := t.TempDir()
+	path := filepath.Join(dirPath, "leased")
+	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=TestOpenRegularLeaseHelper$")
+	cmd.Env = append(os.Environ(), "SAFEFS_LEASE_FILE="+path)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	line, _ := bufio.NewReader(out).ReadString('\n')
+	if !strings.HasPrefix(line, "ready") {
+		t.Skipf("a lease cannot be taken here: %q", line)
+	}
+	dir, err := os.Open(dirPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dir.Close() }()
+	done := make(chan error, 1)
+	var f *os.File
+	go func() {
+		var err error
+		f, err = OpenRegularAt(dir, "leased", path, os.O_RDONLY, 0)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("OpenRegularAt under a lease: %v", err)
+		}
+		if f.Name() != path {
+			t.Fatalf("the file is named %q, want %q", f.Name(), path)
+		}
+		defer func() { _ = f.Close() }()
+		b := make([]byte, 4)
+		if n, _ := f.Read(b); string(b[:n]) != "data" {
+			t.Fatalf("read %q", b[:n])
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the open never returned")
+	}
+}
