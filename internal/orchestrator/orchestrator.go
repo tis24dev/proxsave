@@ -974,12 +974,6 @@ func (o *Orchestrator) SaveStatsReport(stats *BackupStats) (err error) {
 		return fmt.Errorf("create log directory: %w", err)
 	}
 
-	file, err := fs.OpenFile(reportPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0640)
-	if err != nil {
-		return fmt.Errorf("create stats report: %w", err)
-	}
-	defer closeIntoErr(&err, file, "close stats report")
-
 	durationSeconds := stats.Duration.Seconds()
 	compressionRatio := stats.CompressionRatio
 	if compressionRatio == 0 && stats.BytesCollected > 0 {
@@ -1056,10 +1050,20 @@ func (o *Orchestrator) SaveStatsReport(stats *BackupStats) (err error) {
 		ManifestPath:       stats.ManifestPath,
 	}
 
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(payload); err != nil {
-		return fmt.Errorf("write stats report: %w", err)
+	// LOG_PATH may be a share: the report goes through an exclusive temp and a rename.
+	var encodeErr error
+	if err := safefs.WriteReplacing(fs, reportPath, 0640, func(w io.Writer) error {
+		encoder := json.NewEncoder(w)
+		encoder.SetIndent("", "  ")
+		if encodeErr = encoder.Encode(payload); encodeErr != nil {
+			return encodeErr
+		}
+		return nil
+	}); err != nil {
+		if encodeErr != nil {
+			return fmt.Errorf("write stats report: %w", encodeErr)
+		}
+		return fmt.Errorf("create stats report: %w", err)
 	}
 
 	o.logger.Debug("Backup stats written to %s", reportPath)

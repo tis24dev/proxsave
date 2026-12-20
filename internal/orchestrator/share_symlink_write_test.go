@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tis24dev/proxsave/internal/backup"
+	"github.com/tis24dev/proxsave/internal/types"
 )
 
 // plantSymlink makes dest a symlink to a local file holding "keep", the way a host
@@ -162,6 +163,29 @@ func TestWriteLegacyMetadataAliasDoesNotBlockOnAFifoManifest(t *testing.T) {
 		t.Fatal("an alias was written from a FIFO")
 	}
 	requireNoTempLeft(t, share)
+}
+
+// LOG_PATH may be a share: the stats report goes through the exclusive temp like the other
+// share-resident outputs, with the mode and content it always had.
+func TestSaveStatsReportDoesNotFollowPlantedSymlink(t *testing.T) {
+	logDir := t.TempDir()
+	o := New(newTestLogger(), false)
+	o.SetBackupConfig(t.TempDir(), logDir, types.CompressionXZ, 9, 0, "ultra", nil)
+	now := time.Now()
+	stats := &BackupStats{Hostname: "h", ProxmoxType: types.ProxmoxBS, Timestamp: now, StartTime: now, EndTime: now}
+	planted := filepath.Join(logDir, "backup-stats-"+now.Format("20060102-150405")+".json")
+	victim := plantSymlink(t, planted)
+
+	if err := o.SaveStatsReport(stats); err != nil {
+		t.Fatalf("SaveStatsReport: %v", err)
+	}
+	requireVictimUntouched(t, victim)
+	requireRegularMode(t, planted, 0o640)
+	b, err := os.ReadFile(planted)
+	if err != nil || !strings.Contains(string(b), `"hostname": "h"`) {
+		t.Fatalf("report content %q, %v", b, err)
+	}
+	requireNoTempLeft(t, logDir)
 }
 
 // createTempFailFS fails the exclusive temp open every share-resident write now goes through
