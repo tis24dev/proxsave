@@ -172,8 +172,14 @@ func TestCloudRetentionOrphanLogsShareTheBudget(t *testing.T) {
 	cfg := &config.Config{RcloneTimeoutOperation: 1, CloudBatchSize: 100, CloudLogPath: "remote:logs"}
 	e := newBudgetEnv(t, cfg, 3, 600*time.Millisecond)
 	inner := e.cs.execCommand
+	lsfCalls := 0
 	e.cs.execCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if args[0] == "lsf" {
+			// The first listing is the log count, made before the pass budget starts;
+			// the one of the orphan-log cleanup comes after the archives, inside it.
+			if lsfCalls++; lsfCalls == 1 {
+				return nil, nil
+			}
 			<-ctx.Done() // a log folder that never answers
 			return nil, ctx.Err()
 		}
@@ -278,6 +284,28 @@ func TestCloudRetentionOrphanLogEndedByTheBudgetIsNotAFailure(t *testing.T) {
 	}, []*types.BackupMetadata{{BackupFile: "node-backup-20241110-010000.tar.zst", Timestamp: time.Date(2024, 11, 10, 1, 0, 0, 0, time.UTC)}}, nil)
 	if res.notDeleted != 1 || strings.Contains(logs.String(), "Log not deleted") {
 		t.Fatalf("notDeleted = %d, log:\n%s", res.notDeleted, logs.String())
+	}
+}
+
+// The count of the logs keeps a bound of its own: a log folder whose listing takes the
+// whole RCLONE_TIMEOUT_OPERATION must not leave the archives undeleted.
+func TestCloudRetentionSlowLogCountDoesNotSpendThePassBudget(t *testing.T) {
+	cfg := &config.Config{RcloneTimeoutOperation: 1, CloudBatchSize: 100, CloudLogPath: "remote:logs"}
+	e := newBudgetEnv(t, cfg, 3, 10*time.Millisecond)
+	inner := e.cs.execCommand
+	e.cs.execCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if args[0] == "lsf" {
+			<-ctx.Done() // a log folder that answers only when its bound ends
+			return nil, ctx.Err()
+		}
+		return inner(ctx, name, args...)
+	}
+	deleted, err := e.cs.ApplyRetention(context.Background(), RetentionConfig{Policy: "simple", MaxBackups: 1})
+	if err != nil {
+		t.Fatalf("ApplyRetention: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted %d of 2: the log count used the budget of the pass\n%s", deleted, e.logs.String())
 	}
 }
 

@@ -2812,6 +2812,12 @@ func (c *CloudStorage) ApplyRetention(ctx context.Context, config RetentionConfi
 		return 0, nil
 	}
 
+	// The log count keeps its own bound, as it had before the pass budget: counted
+	// inside the budget, a slow log listing would use all of it and no archive would be
+	// deleted. It reads the same archives the policy will look at.
+	eligible, _ := partitionRetentionEligible(backups)
+	initialLogs := c.countLogFiles(ctx, eligible)
+
 	// One budget for everything the pass deletes, archives, their logs and the orphan
 	// logs alike (see retentionPassContext).
 	passCtx, endPass := c.retentionPassContext(ctx)
@@ -2820,9 +2826,9 @@ func (c *CloudStorage) ApplyRetention(ctx context.Context, config RetentionConfi
 
 	// Apply appropriate retention policy
 	if config.Policy == "gfs" {
-		deleted, err = c.applyGFSRetention(passCtx, backups, config)
+		deleted, err = c.applyGFSRetention(passCtx, backups, config, initialLogs)
 	} else {
-		deleted, err = c.applySimpleRetention(passCtx, backups, config.MaxBackups)
+		deleted, err = c.applySimpleRetention(passCtx, backups, config.MaxBackups, initialLogs)
 	}
 	if err != nil {
 		return deleted, err
@@ -2979,7 +2985,7 @@ func (c *CloudStorage) deleteLogObject(ctx context.Context, name string) error {
 }
 
 // applyGFSRetention applies GFS (Grandfather-Father-Son) retention policy
-func (c *CloudStorage) applyGFSRetention(ctx context.Context, backups []*types.BackupMetadata, config RetentionConfig) (int, error) {
+func (c *CloudStorage) applyGFSRetention(ctx context.Context, backups []*types.BackupMetadata, config RetentionConfig, initialLogs int) (int, error) {
 	eligible, inert := partitionRetentionEligible(backups)
 	c.retTally.skipped = logRetentionSkipped(c.logger, "Cloud Storage", inert)
 	backups = eligible
@@ -3016,11 +3022,11 @@ func (c *CloudStorage) applyGFSRetention(ctx context.Context, backups []*types.B
 	})
 
 	// Delete in batches to avoid API rate limits
-	return c.deleteBatched(ctx, toDelete, backups)
+	return c.deleteBatched(ctx, toDelete, backups, initialLogs)
 }
 
 // applySimpleRetention applies simple count-based retention policy
-func (c *CloudStorage) applySimpleRetention(ctx context.Context, backups []*types.BackupMetadata, maxBackups int) (int, error) {
+func (c *CloudStorage) applySimpleRetention(ctx context.Context, backups []*types.BackupMetadata, maxBackups int, initialLogs int) (int, error) {
 	if maxBackups <= 0 {
 		c.logger.Debug("Retention disabled for cloud storage (maxBackups = %d)", maxBackups)
 		return 0, nil
@@ -3049,13 +3055,14 @@ func (c *CloudStorage) applySimpleRetention(ctx context.Context, backups []*type
 	slices.Reverse(oldBackups)
 
 	// Delete in batches to avoid API rate limits
-	return c.deleteBatched(ctx, oldBackups, backups)
+	return c.deleteBatched(ctx, oldBackups, backups, initialLogs)
 }
 
 // deleteBatched deletes backups in batches to avoid API rate limits. all is every
 // backup the policy looked at: its count is the total, and its archives name the
-// logs counted as this destination's.
-func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.BackupMetadata, all []*types.BackupMetadata) (int, error) {
+// logs counted as this destination's. initialLogs is that count of logs, made by the
+// caller before the pass budget started (-1 when there is none).
+func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.BackupMetadata, all []*types.BackupMetadata, initialLogs int) (int, error) {
 	backups = withoutRetentionProtected(c.logger, "Cloud storage", backups, c.thisRunArchive, time.Now())
 	totalBackups := len(all)
 	deleted := 0
@@ -3063,7 +3070,6 @@ func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.Backu
 	c.retTally.planned = len(backups)
 	batchSize := c.config.CloudBatchSize
 	batchPause := time.Duration(c.config.CloudBatchPause) * time.Second
-	initialLogs := c.countLogFiles(ctx, all)
 
 	for i, backup := range backups {
 		if err := ctx.Err(); err != nil {

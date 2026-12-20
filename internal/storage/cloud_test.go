@@ -1309,7 +1309,7 @@ func TestCloudStorageApplyGFSRetentionKeepsMinimumDailyBackup(t *testing.T) {
 	}
 	retentionCfg := RetentionConfig{Policy: "gfs", Daily: 0, Weekly: 0, Monthly: 0, Yearly: -1}
 
-	deleted, err := cs.applyGFSRetention(context.Background(), backups, retentionCfg)
+	deleted, err := cs.applyGFSRetention(context.Background(), backups, retentionCfg, -1)
 	if err != nil {
 		t.Fatalf("applyGFSRetention() error = %v", err)
 	}
@@ -1811,7 +1811,7 @@ func TestCloudDeleteBatchedStopsOnACancelBeforeTheDelete(t *testing.T) {
 		{BackupFile: "node-backup-20240101-000000.tar.zst", Timestamp: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)},
 		{BackupFile: "node-backup-20240102-000000.tar.zst", Timestamp: time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)},
 	}
-	deleted, err := cs.deleteBatched(ctx, backups, backups)
+	deleted, err := cs.deleteBatched(ctx, backups, backups, -1)
 	if deleted != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("deleteBatched = %d, %v; want 0, context.Canceled", deleted, err)
 	}
