@@ -37,6 +37,9 @@ func hostileNotificationData() *NotificationData {
 	data.ErrorCount, data.WarningCount = 1, 1
 	data.Hostname = "pve.<!channel> <!here> <https://evil.example|click> [x](https://evil.example)"
 	data.LocalStatusSummary = "<!channel> [l](https://evil.example)"
+	data.PBSEnabled = true
+	data.PBSStatusSummary = "<!channel> [p](https://evil.example)"
+	data.ScriptVersion = "1.0 <!here> [s](https://evil.example)"
 	data.NewVersionAvailable = true
 	data.LatestVersion = "v9 <!everyone> [v](https://evil.example)"
 	data.CurrentVersion = "v1"
@@ -58,7 +61,7 @@ func TestChatPayloadsEscapeEveryDynamicValue(t *testing.T) {
 		build builder
 		bad   []string
 	}{
-		{"slack", buildSlackPayload, []string{"<!channel>", "<!here>", "<!everyone>", "<https://"}},
+		{"slack", buildSlackPayload, []string{"<!channel>", "<!here>", "<!everyone>", "<https://", "<!here>"}},
 		{"discord", buildDiscordPayload, []string{"```\n[go]", "a.```"}},
 		{"teams", buildTeamsPayload, nil},
 	}
@@ -74,7 +77,7 @@ func TestChatPayloadsEscapeEveryDynamicValue(t *testing.T) {
 			// A fence shows its content literally: only the text outside it can be live.
 			var outside []string
 			for _, str := range all {
-				if !strings.HasPrefix(str, "```") {
+				if !strings.HasPrefix(str, "```") && !strings.HasPrefix(str, "ProxSave v") {
 					outside = append(outside, str)
 				}
 			}

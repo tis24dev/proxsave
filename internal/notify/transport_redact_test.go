@@ -144,3 +144,38 @@ func TestWebhookStillFollowsHonestRedirects(t *testing.T) {
 		t.Fatalf("https: err=%v hits=%d", err, hits)
 	}
 }
+
+func TestGotifyRefusesRedirectToAnotherHostWithUserInfo(t *testing.T) {
+	var hits int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer target.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+	var out bytes.Buffer
+	logger := logging.New(types.LogLevelDebug, false)
+	logger.SetOutput(&out)
+	g, err := NewGotifyNotifier(GotifyConfig{Enabled: true, ServerURL: "http://user:Passw0rdValue1@localhost:" + strings.Split(origin.URL, ":")[2], Token: "GotifyToken12345"}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := g.Send(context.Background(), createTestNotificationData())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success || hits != 0 {
+		t.Fatalf("success=%v hits=%d, want a refused redirect", res.Success, hits)
+	}
+}
+
+func TestWebhookInvalidURLErrorDoesNotCarryTheURL(t *testing.T) {
+	n, ep, out := webhookForURL(t, "http://%zz/hook/PathTokenValue999")
+	err := n.sendToEndpoint(context.Background(), ep, createTestNotificationData())
+	if err == nil {
+		t.Fatal("nil error")
+	}
+	if strings.Contains(out.String(), "PathTokenValue999") || strings.Contains(err.Error(), "PathTokenValue999") {
+		t.Fatalf("token leaked: %v / %s", err, out.String())
+	}
+}

@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,10 +219,30 @@ func TestSecretMaskedAfterSanitizing(t *testing.T) {
 	l.Info("a %s b", "hunter2\u200bsecret")
 	l.Info("a %s b", "line1-secret\r\nline2-secret")
 	l.AppendRaw("raw hunter2\u200bsecret")
+	l.AppendRaw("plain hunter2secret")
 	lines := readLines(t, l, path)
 	for _, s := range append(lines, out.String()) {
 		if strings.Contains(s, "hunter2") || strings.Contains(s, "line2-secret") || strings.Contains(s, "line1-secret") {
 			t.Fatalf("secret visible: %q", s)
 		}
+	}
+}
+
+func TestBootstrapConsoleLinesAreOneLine(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := os.Stdout
+	os.Stdout = w
+	b := NewBootstrapLogger()
+	b.Println("a\n[ts] ERROR    forged\x1b[2J")
+	b.Printf("c\n%s", "d\x1b[2J")
+	os.Stdout = prev
+	_ = w.Close()
+	data, _ := io.ReadAll(r)
+	got := string(data)
+	if strings.Count(got, "\n") != 2 || strings.Contains(got, "\x1b") {
+		t.Fatalf("console = %q", got)
 	}
 }

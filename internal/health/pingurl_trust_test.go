@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -125,4 +126,40 @@ func TestCentralizedPingClientDoesNotLeaveTheHost(t *testing.T) {
 	if err := r2.Heartbeat(context.Background()); err != nil || same != 1 {
 		t.Fatalf("same-host redirect: err=%v hits=%d", err, same)
 	}
+}
+
+func TestCentralizedPingClientRefusesHTTPSToHTTP(t *testing.T) {
+	var hits int
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer plain.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Same host name and port as the redirect target is impossible, so point at the
+		// plain server by the same address: the host check passes only if hosts are equal.
+		http.Redirect(w, r, "http://"+r.Host+"/ping/x", http.StatusTemporaryRedirect)
+	}))
+	defer secure.Close()
+	client := CentralizedPingClient()
+	client.Transport = secure.Client().Transport
+	r := NewReporter(Config{Client: client, AliveURL: secure.URL + "/ping/a"})
+	_ = r.Heartbeat(context.Background())
+	if hits != 0 {
+		t.Fatalf("plain target reached %d times", hits)
+	}
+	// The guard itself, for a redirect on the same host.
+	via := []*http.Request{{URL: mustParse(t, "https://hc.example/ping/a")}}
+	if err := client.CheckRedirect(&http.Request{URL: mustParse(t, "http://hc.example/ping/a")}, via); err == nil {
+		t.Fatal("https to http on the same host was allowed")
+	}
+	if err := client.CheckRedirect(&http.Request{URL: mustParse(t, "https://hc.example/ping/b")}, via); err != nil {
+		t.Fatalf("same-host https redirect refused: %v", err)
+	}
+}
+
+func mustParse(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
 }
