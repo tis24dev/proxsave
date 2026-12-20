@@ -1,9 +1,12 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"github.com/tis24dev/proxsave/internal/logging"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tis24dev/proxsave/internal/config"
@@ -82,5 +85,33 @@ func TestCloudStoreDoesNotUploadASymlinkedSidecar(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, filepath.Base(archive))); err != nil {
 		t.Fatalf("the archive must still be uploaded: %v", err)
+	}
+}
+
+// A sidecar that is not a regular file is left out before the copy is tried: it is not a
+// failed sidecar, so the run reports no sidecar problem for it.
+func TestSecondaryStoreSkipsASymlinkedSidecarWithoutReportingAFailure(t *testing.T) {
+	srcDir := t.TempDir()
+	destDir := t.TempDir()
+	archive, _ := writeBackupSet(t, srcDir, false)
+	plantSidecarLink(t, archive)
+
+	var out bytes.Buffer
+	logger := logging.New(types.LogLevelDebug, false)
+	logger.SetOutput(&out)
+	cfg := &config.Config{SecondaryEnabled: true, SecondaryPath: destDir}
+	s, err := NewSecondaryStorage(cfg, logger, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.fsInfo = &FilesystemInfo{Path: destDir, Type: FilesystemExt4}
+	if err := s.Store(context.Background(), archive, &types.BackupMetadata{}); err != nil {
+		t.Fatalf("Store: %v", err)
+	}
+	if strings.Contains(out.String(), "Sidecar failed") {
+		t.Fatalf("a skipped sidecar was reported as failed:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "skipping sidecar "+filepath.Base(archive)+".metadata.sha256: not a regular file") {
+		t.Fatalf("the skip is not in the DEBUG evidence:\n%s", out.String())
 	}
 }

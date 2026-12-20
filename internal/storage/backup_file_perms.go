@@ -121,6 +121,10 @@ func backupFileOwnership(cfg *config.Config, logger *logging.Logger) (int, int, 
 	return uid, gid, backup.SharedArtifactFilePerm
 }
 
+// backupSetDirHeld is a test hook called once the destination folder is held, before any
+// name is opened under it.
+var backupSetDirHeld = func() {}
+
 // setBackupSetPermissions gives every file of the backup set backupFile belongs to
 // (the bundle, or the archive and its sidecars) that exists next to it the owner and
 // mode backupFileOwnership returns. warn reports a file whose owner or mode could not
@@ -139,6 +143,7 @@ func setBackupSetPermissions(ctx context.Context, cfg *config.Config, logger *lo
 		logger.Debug("Backup files: cannot open %s to set permissions: %v", dirPath, err)
 		return
 	}
+	backupSetDirHeld()
 	abandoned := false
 	for _, path := range buildBackupCandidatePaths(backupFile, true) {
 		err := d.SetPermissionsAt(ctx, dir, filepath.Base(path), path, uid, gid, mode, fsInfo)

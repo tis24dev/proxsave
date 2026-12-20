@@ -45,7 +45,7 @@ func walkRootBounded(ctx context.Context, root *os.Root, display, rel string, d 
 	}
 
 	entries, err := Run(ctx, "readdir", path.Join(display, rel), timeout, func() ([]fs.DirEntry, error) {
-		return readRootDir(root, rel)
+		return rootReadDir(root, rel)
 	})
 	if err != nil {
 		if cbErr := fn(rel, d, err); cbErr != nil && cbErr != fs.SkipDir {
@@ -85,4 +85,15 @@ func readRootDir(root *os.Root, rel string) ([]fs.DirEntry, error) {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	return entries, nil
+}
+
+// rootReadDir is readRootDir; a seam so a test can make a directory read hang like a dead mount.
+var rootReadDir = readRootDir
+
+// SetRootReadDirForTest replaces the directory read of WalkRootBounded and returns the restore
+// func. Test-only, not safe for concurrent use.
+func SetRootReadDirForTest(fn func(root *os.Root, rel string) ([]fs.DirEntry, error)) (restore func()) {
+	prev := rootReadDir
+	rootReadDir = fn
+	return func() { rootReadDir = prev }
 }

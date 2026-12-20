@@ -73,9 +73,6 @@ func TestPermissionsFooterNamesABackupPathWithAFailedEntry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, "backup", "pve1-backup-20261001-010101.tar.xz"), []byte("x"), 0o000); err != nil {
 		t.Fatal(err)
 	}
-	// The walk's chmod now goes through its root, which an owner can always do: make that
-	// chmod fail for the file.
-	failChmodOf(t, filepath.Join(base, "backup", "pve1-backup-20261001-010101.tar.xz"))
 	cfgPath := filepath.Join(base, "configs", "backup.env")
 	env := "BASE_DIR=" + base + "\nBACKUP_PATH=" + filepath.Join(base, "backup") + "\nLOG_PATH=" + filepath.Join(base, "log") +
 		"\nSET_BACKUP_PERMISSIONS=true\nBACKUP_USER=" + usr + "\nBACKUP_GROUP=" + grp + "\nSECONDARY_ENABLED=false\n"

@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/tis24dev/proxsave/internal/config"
@@ -32,19 +31,6 @@ func openTestRoot(t *testing.T, dir string) *os.Root {
 	}
 	t.Cleanup(func() { _ = r.Close() })
 	return r
-}
-
-// failChmodOf makes the walk's chmod of the entry named path fail with EACCES.
-func failChmodOf(t *testing.T, path string) {
-	t.Helper()
-	prev := rootChmod
-	t.Cleanup(func() { rootChmod = prev })
-	rootChmod = func(root *os.Root, rel string, mode os.FileMode, wantDir bool) error {
-		if filepath.Base(rel) == filepath.Base(path) {
-			return &os.PathError{Op: "chmod", Path: rel, Err: syscall.EACCES}
-		}
-		return prev(root, rel, mode, wantDir)
-	}
 }
 
 func permWalkTestLogger() *logging.Logger {
@@ -95,10 +81,6 @@ func TestApplyBackupPermissions_UnreadableSubdirIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
-	// The chmod now goes through the walk's root, which an owner can always do (the old
-	// path opened the directory first and failed on mode 0000): make that chmod fail so
-	// the directory stays unreadable.
-	failChmodOf(t, sub)
 
 	failed, err := applyDirOwnershipRecursive(context.Background(), openTestRoot(t, dir), dir, os.Getuid(), os.Getgid(), 0, false, permWalkTestLogger())
 	if err != nil || failed != 1 {

@@ -8,7 +8,8 @@ import (
 	"syscall"
 )
 
-// sharedFsMagic are the filesystems whose directory entries a remote writer controls.
+// sharedFsMagic are the statfs magic numbers of the filesystems whose directory entries a
+// remote writer controls.
 var sharedFsMagic = map[int64]bool{
 	0x6969:     true, // NFS
 	0xFF534D42: true, // CIFS
@@ -16,6 +17,23 @@ var sharedFsMagic = map[int64]bool{
 	0x00C36400: true, // Ceph
 	0x65735546: true, // FUSE
 	0x01021997: true, // 9p
+}
+
+// IsSharedFsMagic is the decision on a statfs filesystem type: true for a network or FUSE
+// filesystem, whose directory entries a remote writer controls.
+func IsSharedFsMagic(magic int64) bool { return sharedFsMagic[magic] }
+
+// leavesShare is the decision on the devices: sharedDevs holds the st_dev of each directory
+// that held a symlink on a shared filesystem, final the st_dev of the directory the path
+// resolved to. The path leaves the share when any of those links sits on another device
+// than the one it resolved to.
+func leavesShare(sharedDevs []uint64, final uint64) bool {
+	for _, d := range sharedDevs {
+		if d != final {
+			return true
+		}
+	}
+	return false
 }
 
 // dirIsShared reports whether the directory held by fd is on a filesystem whose entries a
@@ -27,7 +45,7 @@ var (
 		if err := syscall.Fstatfs(fd, &st); err != nil {
 			return false, err
 		}
-		return sharedFsMagic[int64(st.Type)], nil
+		return IsSharedFsMagic(int64(st.Type)), nil
 	}
 	dirDevice = func(fd int) (uint64, error) {
 		var st syscall.Stat_t
@@ -170,19 +188,15 @@ func ResolveHeldDir(dir string) (*HeldDir, error) {
 	}
 	// Every check that can fail runs before the descriptor is wrapped, so it has one owner
 	// at each point: the raw number until here, the *os.File after.
-	leavesShare := false
+	out := false
 	if len(sharedDevs) > 0 {
 		dev, err := dirDevice(cur)
 		if err != nil {
 			return fail("fstat", "", err)
 		}
-		for _, d := range sharedDevs {
-			if d != dev {
-				leavesShare = true
-			}
-		}
+		out = leavesShare(sharedDevs, dev)
 	}
-	return &HeldDir{File: os.NewFile(uintptr(cur), real), Real: real, LeavesShare: leavesShare}, nil
+	return &HeldDir{File: os.NewFile(uintptr(cur), real), Real: real, LeavesShare: out}, nil
 }
 
 // openHeldComponent opens name under the held directory cur. A real open for reading goes

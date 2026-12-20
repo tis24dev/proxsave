@@ -200,3 +200,36 @@ func TestOpenDirUnderRootFileInPlaceOfTheFolder(t *testing.T) {
 		t.Fatalf("err = %v, want %q", err, want)
 	}
 }
+
+// The folder that was checked is the folder that is returned: a name swapped for a link to
+// another folder after the check changes nothing for the descriptor.
+func TestOpenDirUnderRootReturnsTheCheckedDirectoryWhateverHappensToTheName(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	prev := dirChecked
+	t.Cleanup(func() { dirChecked = prev })
+	dirChecked = func() {
+		if err := os.Rename(filepath.Join(root, "daemon"), filepath.Join(root, "daemon.moved")); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "daemon")); err != nil {
+			t.Error(err)
+		}
+	}
+	d, err := OpenDirUnderRoot(context.Background(), root, "daemon", 0o755, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	got, err := d.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(filepath.Join(root, "daemon.moved"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(got, want) {
+		t.Fatal("the returned descriptor is not the directory that was checked")
+	}
+}

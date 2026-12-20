@@ -111,6 +111,9 @@ func openRegularAt(dir *os.File, base, path string, flag int, perm os.FileMode) 
 	return os.NewFile(uintptr(fd), path), nil
 }
 
+// dirChecked is a test hook called once the folder has been checked, before it is returned.
+var dirChecked = func() {}
+
 // OpenDirUnderRoot creates the directory name directly under root (an existing directory)
 // when it is not there, and returns it held open. A name that leaves root (an entry another
 // host replaced by a symlink to a directory elsewhere) is refused. It goes through an
@@ -144,6 +147,7 @@ func OpenDirUnderRoot(ctx context.Context, root, name string, perm os.FileMode, 
 			return nil, err
 		}
 		defer func() { _ = sub.Close() }()
+		dirChecked()
 		return sub.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	})
 }

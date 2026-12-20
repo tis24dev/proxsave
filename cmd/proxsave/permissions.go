@@ -270,6 +270,9 @@ var rootChmod = func(root *os.Root, rel string, mode os.FileMode, wantDir bool) 
 	return safefs.ChmodNoFollowIn(root, rel, mode, wantDir)
 }
 
+// rootLchown is the chown of a walked entry, through the walk's root; a seam like rootChmod.
+var rootLchown = func(root *os.Root, rel string, uid, gid int) error { return root.Lchown(rel, uid, gid) }
+
 func applyDirOwnershipRecursive(ctx context.Context, root *os.Root, display string, uid, gid int, timeout time.Duration, dryRun bool, logger *logging.Logger) (failed int, err error) {
 	if dryRun {
 		logger.Info("DRY RUN: would recursively set ownership %d:%d, 0750 directory perms and 0640 backup file perms on %s", uid, gid, display)
@@ -327,7 +330,7 @@ func applyOwnershipWalkEntry(ctx context.Context, root *os.Root, display, rel st
 	// outside the backup tree (the walk itself never descends symlinks). For
 	// regular files and directories it is identical to chown.
 	if _, err := safefs.Run(ctx, "lchown", path, timeout, func() (struct{}, error) {
-		return struct{}{}, root.Lchown(rel, uid, gid)
+		return struct{}{}, rootLchown(root, rel, uid, gid)
 	}); err != nil {
 		// Do not stop on chown errors (including timeouts); log at debug level and count.
 		logger.Debug("chown failed on %s: %v", path, err)
