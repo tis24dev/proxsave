@@ -3260,7 +3260,46 @@ func (c *CloudStorage) callWaitForRetry(ctx context.Context, d time.Duration) er
 }
 
 func defaultRunCommand(ctx context.Context, name string, args ...string) (rcloneOutput, error) {
-	cmd, err := safeexec.CommandContext(ctx, name, args...)
+	return runCommandCapped(ctx, rcloneOutputCap(args), name, args...)
+}
+
+// rcloneOutputCap is the most stdout kept from the rclone call args: a manifest read
+// ("rclone cat") is capped like every other manifest read, the others are not.
+func rcloneOutputCap(args []string) int64 {
+	if len(args) > 0 && args[0] == "cat" {
+		return backup.MaxManifestBytes
+	}
+	return 0
+}
+
+// cappedBuffer keeps what it is given up to limit bytes. The first write past the cap is
+// refused and stops the command, so a remote object that never ends is not read on.
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	limit    int64
+	overflow bool
+	stop     context.CancelFunc
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if int64(b.buf.Len()+len(p)) > b.limit {
+		b.overflow = true
+		b.stop()
+		return 0, safefs.ErrTooLarge
+	}
+	return b.buf.Write(p)
+}
+
+// runCommandCapped is defaultRunCommand with stdout limited to limit bytes (0: no
+// limit). Past the limit rclone is stopped and the call fails with safefs.ErrTooLarge.
+func runCommandCapped(ctx context.Context, limit int64, name string, args ...string) (rcloneOutput, error) {
+	runCtx := ctx
+	stop := context.CancelFunc(func() {})
+	if limit > 0 {
+		runCtx, stop = context.WithCancel(ctx)
+		defer stop()
+	}
+	cmd, err := safeexec.CommandContext(runCtx, name, args...)
 	if err != nil {
 		return rcloneOutput{}, err
 	}
@@ -3276,10 +3315,23 @@ func defaultRunCommand(ctx context.Context, name string, args ...string) (rclone
 	// "<name>.<hash>.partial" of an upload they did not finish, which a SIGKILL
 	// leaves on the remote. One that does not exit within WaitDelay is SIGKILLed.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	var capped *cappedBuffer
+	if limit > 0 {
+		capped = &cappedBuffer{limit: limit, stop: stop}
+		cmd.Stdout = capped
+	} else {
+		cmd.Stdout = &stdout
+	}
 	cmd.Stderr = &stderr
 	err = cmd.Run()
+	if capped != nil {
+		stdout = capped.buf
+		if capped.overflow {
+			return rcloneOutput{stdout: stdout.Bytes(), stderr: stderr.Bytes()}, fmt.Errorf("rclone output %w (%d bytes)", safefs.ErrTooLarge, limit)
+		}
+	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && ctx.Err() != nil && exitErr.ExitCode() == rcloneTerminatedExitCode {
 		err = &rcloneTerminatedError{err: err}
 	}

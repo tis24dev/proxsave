@@ -22,6 +22,7 @@ import (
 	"github.com/tis24dev/proxsave/internal/input"
 	"github.com/tis24dev/proxsave/internal/logging"
 	"github.com/tis24dev/proxsave/internal/safeexec"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -265,6 +266,26 @@ func inspectRcloneBundleManifest(ctx context.Context, remotePath string, logger 
 	return manifest, nil
 }
 
+// cappedWriter keeps what it is given up to limit bytes; the first write past the cap is
+// refused and calls stop, so a source that never ends is not read on.
+type cappedWriter struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+	stop     context.CancelFunc
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.limit {
+		w.overflow = true
+		w.stop()
+		return 0, safefs.ErrTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+func (w *cappedWriter) Bytes() []byte { return w.buf.Bytes() }
+
 // inspectRcloneMetadataManifest reads a sidecar metadata file from an rclone
 // remote by streaming it through "rclone cat" and parsing it as either the
 // JSON manifest format or the legacy KEY=VALUE format.
@@ -273,7 +294,10 @@ func inspectRcloneMetadataManifest(ctx context.Context, remoteMetadataPath, remo
 	defer func() { done(err) }()
 	logging.DebugStep(logger, "inspect rclone metadata manifest", "executing: rclone cat %s", remoteMetadataPath)
 
-	cmd, err := safeexec.CommandContext(ctx, "rclone", "cat", remoteMetadataPath)
+	// A remote object that never ends is read up to the manifest cap, then rclone is stopped.
+	catCtx, stopCat := context.WithCancel(ctx)
+	defer stopCat()
+	cmd, err := safeexec.CommandContext(catCtx, "rclone", "cat", remoteMetadataPath)
 	if err != nil {
 		return nil, fmt.Errorf("prepare rclone metadata cat: %w", err)
 	}
@@ -298,14 +322,18 @@ func inspectRcloneMetadataManifest(ctx context.Context, remoteMetadataPath, remo
 	// legacy KEY=VALUE branch below and yields a manifest carrying only ArchivePath,
 	// with no checksum. The legacy branch itself stays: it is a real older format,
 	// and what changes is only that valid JSON no longer reaches it.
-	var stdout, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdout
+	var stderrBuf bytes.Buffer
+	stdout := &cappedWriter{limit: backup.MaxManifestBytes, stop: stopCat}
+	cmd.Stdout = stdout
 	cmd.Stderr = &stderrBuf
 	if err := cmd.Run(); err != nil {
+		if stdout.overflow {
+			return nil, fmt.Errorf("rclone cat %s: output %w (%d bytes)", remoteMetadataPath, safefs.ErrTooLarge, backup.MaxManifestBytes)
+		}
 		// The reason is on stderr; the error path is a transcript, so both streams are
 		// reported here.
 		return nil, fmt.Errorf("rclone cat %s failed: %w (output: %s)", remoteMetadataPath, err,
-			strings.TrimSpace(stderrBuf.String()+"\n"+stdout.String()))
+			strings.TrimSpace(stderrBuf.String()+"\n"+string(stdout.Bytes())))
 	}
 	if noise := strings.TrimSpace(stderrBuf.String()); noise != "" {
 		logDebug(logger, "rclone cat %s wrote to stderr while succeeding: %s", remoteMetadataPath, noise)

@@ -61,6 +61,19 @@ type Manifest struct {
 	PassphraseSalt string `json:"passphrase_salt,omitempty"`
 }
 
+// MaxManifestBytes caps a manifest read from a place another host can write to: a
+// sidecar, the manifest member of a bundle, the output of "rclone cat". A real one is
+// about 650 bytes, and the largest the fields allow (4 KiB archive path, 253 byte host
+// name, 16 targets and 16 incomplete-target reasons of 512 bytes) is about 14 KiB, so
+// the cap is 1 MiB, far above both.
+const MaxManifestBytes = 1 << 20
+
+// maxChecksumFileBytes caps a legacy .sha256 file: one hex digest and a file name.
+const maxChecksumFileBytes = 4 << 10
+
+// ErrManifestTooLarge is the cause of a manifest or checksum file above its cap.
+var ErrManifestTooLarge = safefs.ErrTooLarge
+
 // NormalizeChecksum validates and normalizes a SHA256 checksum string.
 func NormalizeChecksum(value string) (string, error) {
 	checksum := strings.ToLower(strings.TrimSpace(value))
@@ -202,7 +215,9 @@ func VerifyChecksumBounded(ctx context.Context, logger *logging.Logger, filePath
 
 // LoadManifest loads a manifest from a JSON file
 func LoadManifest(manifestPath string) (*Manifest, error) {
-	data, err := os.ReadFile(manifestPath)
+	// Sidecars sit on a share other hosts write to: no symlink, no FIFO, no size above
+	// the cap, read through the same open every other share read uses.
+	data, err := safefs.ReadRegularCapped(manifestPath, MaxManifestBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read manifest file: %w", err)
 	}
@@ -350,7 +365,7 @@ func parseLegacyMetadata(scanner *bufio.Scanner, legacy *Manifest) error {
 
 func loadLegacyChecksum(archivePath string, legacy *Manifest) {
 	// Attempt to load checksum from legacy .sha256 file
-	if shaData, err := os.ReadFile(archivePath + ".sha256"); err == nil {
+	if shaData, err := safefs.ReadRegularCapped(archivePath+".sha256", maxChecksumFileBytes); err == nil {
 		if checksum, parseErr := ParseChecksumData(shaData); parseErr == nil {
 			legacy.SHA256 = checksum
 		}

@@ -827,8 +827,12 @@ func manifestFromBundle(bundlePath string) (*backup.Manifest, error) {
 		if filepath.Base(hdr.Name) != expectedName {
 			continue
 		}
+		if hdr.Size > backup.MaxManifestBytes {
+			return nil, fmt.Errorf("manifest in bundle %s: %w (%d bytes)", filepath.Base(bundlePath), safefs.ErrTooLarge, backup.MaxManifestBytes)
+		}
 		var manifest backup.Manifest
-		if err := json.NewDecoder(tr).Decode(&manifest); err != nil {
+		// The declared size is the writer's word: the read is bounded on its own.
+		if err := json.NewDecoder(io.LimitReader(tr, backup.MaxManifestBytes)).Decode(&manifest); err != nil {
 			return nil, fmt.Errorf("parse manifest from bundle %s: %w", filepath.Base(bundlePath), err)
 		}
 		return &manifest, nil
