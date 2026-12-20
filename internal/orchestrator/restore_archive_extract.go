@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/tis24dev/proxsave/internal/backup"
@@ -176,16 +175,17 @@ func (log *restoreExtractionLog) writeHeader(opts restoreArchiveOptions) {
 	_, _ = fmt.Fprintf(log.logFile, "\n")
 }
 
-func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, opts restoreArchiveOptions, extractionLog *restoreExtractionLog) (restoreExtractionStats, map[string]bool, error) {
-	var stats restoreExtractionStats
+func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, opts restoreArchiveOptions, extractionLog *restoreExtractionLog) (stats restoreExtractionStats, extractedSet map[string]bool, err error) {
 	selectiveMode := len(opts.categories) > 0
 	// Record what we actually extracted this run so dedup materialization is gated to
 	// it (F-05-01): only a duplicate symlink created by THIS run is ever rebuilt, never
 	// a pre-existing live symlink an out-of-scope or malicious manifest entry points at.
 	// Built for full restore too (not just selective) so restore-to-/ is protected.
-	extractedSet := map[string]bool{}
+	extractedSet = map[string]bool{}
 	// The symlinks this run created: each is a leaf nothing is written through.
 	links := extractedLinks{}
+	// On every exit, a cancelled or cut short extraction included.
+	defer func() { revalidateExtractedLinks(opts, links, extractedSet, &stats) }()
 	resolver := newParentResolver(opts.destRoot)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -290,25 +290,25 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 			opts.logger.Debug("Extracted %d files...", stats.filesExtracted)
 		}
 	}
-	revalidateExtractedLinks(opts, links, extractedSet, &stats)
 	return stats, extractedSet, nil
 }
 
 // revalidateExtractedLinks judges again, at the end of an extraction into a stage or
-// export folder, every symlink the run created and still has on disk: it was judged
-// before the things it crosses existed or were re-pointed. One that now leads
-// outside the root is removed and counted as failed, so the strict path fails
-// closed. At "/" nothing can leave the root.
+// export folder, every symlink in it: each was judged before the things it crosses
+// existed or were re-pointed. The folder is made for this restore, so all its links come
+// from the archive, those of an earlier extraction into it included. One that now leads
+// outside the root is removed and counted as failed, so the strict path fails closed.
+// At "/" nothing can leave the root.
 func revalidateExtractedLinks(opts restoreArchiveOptions, links extractedLinks, extractedSet map[string]bool, stats *restoreExtractionStats) {
 	if len(links) == 0 || filepath.Clean(opts.destRoot) == string(os.PathSeparator) {
 		return
 	}
-	locations := make([]string, 0, len(links))
-	for location := range links {
-		locations = append(locations, location)
+	_, root, err := prepareRootPathsFS(restoreFS, opts.destRoot)
+	if err != nil {
+		opts.logger.Debug("Symlinks of %s not judged again: %v", opts.destRoot, err)
+		return
 	}
-	slices.Sort(locations)
-	for _, location := range locations {
+	for _, location := range symlinksBelow(root) {
 		target, err := restoreFS.Readlink(location)
 		if err != nil {
 			continue
@@ -317,17 +317,39 @@ func revalidateExtractedLinks(opts restoreArchiveOptions, links extractedLinks, 
 		if !isPathSecurityError(err) {
 			continue
 		}
-		stored := links[location]
+		stored, mine := links[location]
+		if !mine {
+			stored = "./" + filepath.ToSlash(strings.TrimPrefix(location, root+string(os.PathSeparator)))
+		}
 		if removeErr := restoreFS.Remove(location); removeErr != nil && !os.IsNotExist(removeErr) {
 			opts.logger.Debug("Failed to remove unsafe symlink %s: %v", location, removeErr)
 		}
 		opts.logger.Warning("Failed to extract %s: %v", stored, fmt.Errorf("symlink target escapes root after creation: %s -> %s: %w", stored, target, err))
 		stats.filesFailed++
-		if stats.filesExtracted > 0 {
+		if mine && stats.filesExtracted > 0 {
 			stats.filesExtracted--
 		}
 		delete(extractedSet, dedupCleanArchivePath(stored))
 	}
+}
+
+// symlinksBelow lists the symlinks in the tree at dir, without following any.
+func symlinksBelow(dir string) []string {
+	entries, err := restoreFS.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var found []string
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		switch {
+		case e.Type()&os.ModeSymlink != 0:
+			found = append(found, p)
+		case e.IsDir():
+			found = append(found, symlinksBelow(p)...)
+		}
+	}
+	return found
 }
 
 func isDedupManifestEntry(name string) bool {

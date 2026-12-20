@@ -341,3 +341,79 @@ func TestExtractToRoot_LinksAreNotRevalidated(t *testing.T) {
 		t.Fatalf("link removed at /: %v", err)
 	}
 }
+
+// Two extractions write into one export folder: a link the first left inside is led
+// outside by a link of the second, and is removed by the second.
+func TestExtractTwice_LinkOfTheFirstRunLedOutsideByTheSecondIsRemoved(t *testing.T) {
+	rpUseRealFS(t)
+	export := filepath.Join(rpRoot(t), "export")
+	logger, buf := rpLogger()
+	archive := rpWriteTar(t, []rpEntry{
+		rpDir("./etc/one/"), rpSym("./etc/one/l", "../two/b/../../../secret"),
+		rpSym("./etc/one/ok", "not-yet/../x"),
+		rpDir("./etc/two/"), rpSym("./etc/two/b", "."),
+	})
+	one := rpCustomCategory("one", "./etc/one/")
+	two := rpCustomCategory("two", "./etc/two/")
+	if _, err := extractSelectiveArchive(context.Background(), archive, export, []Category{one}, RestoreModeCustom, logger); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(export, "etc/one/l")); err != nil {
+		t.Fatalf("the first run alone must keep the link: %v", err)
+	}
+	if _, err := extractSelectiveArchive(context.Background(), archive, export, []Category{two}, RestoreModeCustom, logger); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(export, "etc/one/l")); !os.IsNotExist(err) {
+		t.Fatalf("a link leading outside the export folder was left: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(export, "etc/one/ok")); err != nil {
+		t.Fatalf("an honest link was removed: %v", err)
+	}
+	if want := "Failed to extract ./etc/one/l: symlink target escapes root after creation"; !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+}
+
+// An extraction that stops midway (cancel, read error) still judges what it created.
+func TestExtract_LinksAreJudgedWhenTheExtractionStopsMidway(t *testing.T) {
+	rpUseRealFS(t)
+	stage := filepath.Join(rpRoot(t), "stage")
+	full := rpTarBytes(t, []rpEntry{
+		rpDir("./etc/one/"),
+		rpSym("./etc/one/l", "b/../../../secret"),
+		rpSym("./etc/one/b", "."),
+		rpFile("./etc/one/big", strings.Repeat("x", 4096)),
+	})
+	archive := filepath.Join(t.TempDir(), "cut.tar")
+	if err := os.WriteFile(archive, full[:len(full)-4096-1024], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logger, _ := rpLogger()
+	if err := extractPlainArchive(context.Background(), archive, stage, logger, nil); err == nil {
+		t.Log("the cut archive was read to the end")
+	}
+	if _, err := os.Lstat(filepath.Join(stage, "etc/one/b")); err != nil {
+		t.Fatalf("the fixture did not get as far as b: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stage, "etc/one/l")); !os.IsNotExist(err) {
+		t.Fatalf("a link leading outside the stage was left: %v", err)
+	}
+}
+
+// After popping a missing component back to an existing directory, the next component
+// is looked up again: a symlink there is followed, not taken as text.
+func TestResolve_ComponentAfterAPoppedMissingOneIsFollowed(t *testing.T) {
+	root := rpRoot(t)
+	canonicalRoot, _ := filepath.EvalSymlinks(root)
+	d := filepath.Join(canonicalRoot, "a", "c")
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..", filepath.Join(d, "b")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolvePathRelativeToBaseWithinRootFS(osFS{}, root, d, "gone/../b/../../secret"); !isPathSecurityError(err) {
+		t.Fatalf("err=%v; want a security error", err)
+	}
+}
