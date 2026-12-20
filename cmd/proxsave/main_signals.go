@@ -31,7 +31,8 @@ func setupRunContextWithSignals(bootstrap *logging.BootstrapLogger, sigChan chan
 		select {
 		case sig := <-sigChan:
 			logging.DebugStepBootstrap(bootstrap, "signal", "received=%v", sig)
-			bootstrap.Info("\nReceived signal %v, initiating graceful shutdown...", sig)
+			bootstrap.Println("")
+			bootstrap.Info("Received signal %v, initiating graceful shutdown...", sig)
 			cancel()
 		case <-ctx.Done():
 		}
