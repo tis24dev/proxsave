@@ -3,6 +3,7 @@ package logging
 import (
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/tis24dev/proxsave/internal/ui/components"
 )
 
@@ -34,16 +35,60 @@ func oneLineRecord(s string) string {
 	// breaks into LF first.
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
-	s = components.SanitizeText(s)
+	s = components.SanitizeText(stripEscapeSequences(s))
 	if !strings.Contains(s, "\n") {
 		return s
 	}
-	parts := strings.Split(s, "\n")
-	kept := parts[:0]
-	for _, p := range parts {
-		if p != "" {
-			kept = append(kept, p)
+	var b strings.Builder
+	for _, p := range strings.Split(s, "\n") {
+		if p == "" {
+			continue
 		}
+		if b.Len() > 0 {
+			// A line feed right after a colon ("output:\nline") reads "output: line".
+			if strings.HasSuffix(b.String(), ":") {
+				b.WriteByte(' ')
+			} else {
+				b.WriteString(lineJoin)
+			}
+		}
+		b.WriteString(p)
 	}
-	return strings.Join(kept, lineJoin)
+	return b.String()
+}
+
+// stripEscapeSequences removes the escape sequences of s like ansi.Strip, except that an
+// OSC/DCS/SOS/PM/APC string that is never terminated loses only its introducer: the rest
+// of the text is the program's own words and a lost reason is worse than a stray "0;".
+func stripEscapeSequences(s string) string {
+	if !strings.ContainsRune(s, 0x1b) {
+		return s
+	}
+	var b strings.Builder
+	var state byte
+	for len(s) > 0 {
+		seq, width, n, newState := ansi.DecodeSequence(s, state, nil)
+		switch {
+		case width > 0:
+			b.WriteString(seq)
+		case isStringIntroducer(seq) && n == len(s) && !stringTerminated(seq):
+			// Unterminated: skip the two-byte introducer, keep the rest as text.
+			b.WriteString(seq[2:])
+		case strings.HasPrefix(seq, "\x1b"):
+			// A complete escape sequence: dropped.
+		default:
+			b.WriteString(seq)
+		}
+		s = s[n:]
+		state = newState
+	}
+	return b.String()
+}
+
+func isStringIntroducer(seq string) bool {
+	return len(seq) >= 2 && seq[0] == 0x1b && strings.IndexByte("]PX^_", seq[1]) >= 0
+}
+
+func stringTerminated(seq string) bool {
+	return strings.HasSuffix(seq, "\x07") || strings.HasSuffix(seq, "\x1b\\") || strings.HasSuffix(seq, "\u009c")
 }

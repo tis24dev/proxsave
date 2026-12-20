@@ -100,7 +100,8 @@ type Logger struct {
 // This is a defense-in-depth net on top of source-level redaction; empty/too
 // short secrets are ignored, and both raw and URL-encoded forms are covered.
 func (l *Logger) RegisterSecret(s string) {
-	forms := secretReplaceForms([]string{s})
+	// The sanitized form too: the record is masked again once it is one clean line.
+	forms := secretReplaceForms([]string{s, oneLineRecord(s)})
 	if len(forms) == 0 {
 		return
 	}
@@ -543,6 +544,11 @@ func (l *Logger) emit(level types.LogLevel, label string, colorOverride string, 
 	// One record is one physical line: after the masking (a secret may span lines),
 	// so file, console, mirror and issue summary all carry the same single line.
 	message = oneLineRecord(message)
+	if len(l.secrets) > 0 {
+		// Again after the sanitizer: a control or zero-width character inside a secret,
+		// or a line break inside one, hid it from the first pass.
+		message = applySecretForms(message, l.secrets)
+	}
 
 	var colorCode string
 	var resetCode string
@@ -767,6 +773,9 @@ func (l *Logger) AppendRaw(message string) {
 		message = applySecretForms(message, l.secrets)
 	}
 	message = oneLineRecord(message)
+	if len(l.secrets) > 0 {
+		message = applySecretForms(message, l.secrets)
+	}
 	timestamp := time.Now().Format(l.timeFormat)
 	// Mirror the raw line to the COLORED tap as an INFO-level line (the same shape
 	// the file records it, and the same color logWithLabel gives Info), so a

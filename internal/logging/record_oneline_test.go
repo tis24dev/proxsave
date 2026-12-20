@@ -176,3 +176,52 @@ func BenchmarkEmitFile100k(b *testing.B) {
 		}
 	}
 }
+
+func TestOneLineRecordUnterminatedStringSequenceKeepsTheText(t *testing.T) {
+	for in, want := range map[string]string{
+		"cannot read \x1b]0;name: permission denied": "cannot read 0;name: permission denied",
+		"\x1b]0;name only":                           "0;name only",
+		"x \x1bPdcs rest of line":                    "x dcs rest of line",
+		"x \u009dtitle rest":                         "x title rest",
+		"x \x1b]0;title\x07 after":                   "x  after",
+		"x \x1b]0;title\x1b\\ after":                 "x  after",
+		"x \x1b[31mred\x1b[0m after":                 "x red after",
+		"cannot read \x1b]0;a\nsecond line stays":    "cannot read 0;a | second line stays",
+	} {
+		if got := oneLineRecord(in); got != want {
+			t.Errorf("oneLineRecord(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestOneLineRecordNoSeparatorAfterAColon(t *testing.T) {
+	for in, want := range map[string]string{
+		"output:\nline 1\nline 2": "output: line 1 | line 2",
+		"output:\r\nline 1":       "output: line 1",
+		"a\nb:\nc":                "a | b: c",
+		"plain\nlines":            "plain | lines",
+		"`zpool import` output:\npool: a\n  state: X": "`zpool import` output: pool: a |   state: X",
+	} {
+		if got := oneLineRecord(in); got != want {
+			t.Errorf("oneLineRecord(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The mask runs again after the sanitizer: a control or zero-width character inside a
+// secret, or a line break inside one registered with a line feed, does not hide it.
+func TestSecretMaskedAfterSanitizing(t *testing.T) {
+	l, out, path := newFileLogger(t)
+	l.RegisterSecret("hunter2secret")
+	l.RegisterSecret("line1-secret\nline2-secret")
+	l.Info("a %s b", "hunter2\x1b[0msecret")
+	l.Info("a %s b", "hunter2\u200bsecret")
+	l.Info("a %s b", "line1-secret\r\nline2-secret")
+	l.AppendRaw("raw hunter2\u200bsecret")
+	lines := readLines(t, l, path)
+	for _, s := range append(lines, out.String()) {
+		if strings.Contains(s, "hunter2") || strings.Contains(s, "line2-secret") || strings.Contains(s, "line1-secret") {
+			t.Fatalf("secret visible: %q", s)
+		}
+	}
+}
