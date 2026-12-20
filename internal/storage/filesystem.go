@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -581,6 +582,66 @@ func (d *FilesystemDetector) SetPermissions(ctx context.Context, path string, ui
 		failed.Mode = err
 	}
 
+	if failed.Owner == nil && failed.Mode == nil {
+		return nil
+	}
+	return &failed
+}
+
+// errNameMissing is what SetPermissionsAt returns for a name that is not in the folder, or
+// that could not be read (already said in DEBUG): the caller leaves it alone without a
+// word, as a candidate of the backup set that was never written.
+var errNameMissing = errors.New("name not in the folder")
+
+// SetPermissionsAt is SetPermissions for a name inside dir, a folder the caller holds open,
+// on a destination another host may write to: the name is opened with openat (O_NOFOLLOW,
+// O_NONBLOCK) under dir, must be a regular file, and the owner and the mode are set on that
+// descriptor (fchown, fchmod), so a symlink planted at the name is never followed. A name
+// that is not a regular file comes back as a *PermissionsError whose Mode is
+// safefs.ErrNotRegular (one fact line, nothing changed); a name that does not exist as
+// errNameMissing. A failed chown does not stop the chmod, and both are reported, as in
+// SetPermissions. path only names the file in errors and DEBUG lines.
+func (d *FilesystemDetector) SetPermissionsAt(ctx context.Context, dir *os.File, name, path string, uid, gid int, mode os.FileMode, fsInfo *FilesystemInfo) error {
+	if fsInfo != nil && !fsInfo.SupportsOwnership {
+		d.logger.Debug("Skipping chown/chmod for %s (filesystem %s doesn't support ownership)", path, fsInfo.Type)
+		return nil
+	}
+
+	f, err := safefs.Run(ctx, "setperm-open", path, d.ioTimeout, func() (*os.File, error) {
+		return safefs.OpenRegularAt(dir, name, path, os.O_RDONLY, 0)
+	})
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return errNameMissing
+	case errors.Is(err, safefs.ErrNotRegular):
+		d.logger.Debug("Not setting the permissions of %s: %v", path, err)
+		return &PermissionsError{Mode: err}
+	case err != nil:
+		// As the stat before it did: a name that cannot be read is skipped, in DEBUG.
+		d.logger.Debug("Backup files: skipping %s: %v", filepath.Base(path), err)
+		return errNameMissing
+	}
+	defer func() {
+		if safefs.IsAbandoned(err) || f == nil {
+			return
+		}
+		_ = f.Close()
+	}()
+
+	var failed PermissionsError
+	if _, err := safefs.Run(ctx, "setperm-chown", path, d.ioTimeout, func() (struct{}, error) {
+		return struct{}{}, f.Chown(uid, gid)
+	}); err != nil {
+		d.logger.Debug("Failed to set ownership for %s (filesystem %s): %v", path, fsTypeLabel(fsInfo), err)
+		// Continue with chmod: the mode is worth setting even when the owner is not.
+		failed.Owner = err
+	}
+	if _, err := safefs.Run(ctx, "setperm-chmod", path, d.ioTimeout, func() (struct{}, error) {
+		return struct{}{}, f.Chmod(mode)
+	}); err != nil {
+		d.logger.Debug("Failed to set permissions for %s (filesystem %s): %v", path, fsTypeLabel(fsInfo), err)
+		failed.Mode = err
+	}
 	if failed.Owner == nil && failed.Mode == nil {
 		return nil
 	}
