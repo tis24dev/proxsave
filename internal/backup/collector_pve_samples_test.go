@@ -181,3 +181,73 @@ func TestPVESamplesRelativeSymlinkCreatesNothingOutside(t *testing.T) {
 		t.Fatalf("the regular sample is missing: %q", got)
 	}
 }
+
+// Samples read under SYSTEM_ROOT_PREFIX keep their path below the prefixed storage root.
+func TestPVESamplesUnderSystemRootPrefixKeepTheirPath(t *testing.T) {
+	root := t.TempDir()
+	staging := t.TempDir()
+	writeArchivePathFixture(t, root, map[string]string{
+		"var/lib/vz/dump/a.log":      "ONE\n",
+		"var/lib/vz/other/dir/a.log": "TWO\n",
+	})
+	cfg := GetDefaultCollectorConfig()
+	cfg.SystemRootPrefix = root
+	cfg.BackupSmallPVEBackups = true
+	cfg.MaxPVEBackupSizeBytes = 1 << 20
+	c := NewCollector(newTestLogger(), cfg, staging, "pve", false)
+	st := pveStorageEntry{Name: "local", Path: "/var/lib/vz", Type: "dir"}
+	if err := c.collectDetailedPVEBackups(context.Background(), st, filepath.Join(staging, "meta"), 0); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(staging, "var/lib/pve-cluster/small_backups/local")
+	for p, want := range map[string]string{"dump/a.log": "ONE\n", "other/dir/a.log": "TWO\n"} {
+		if got, _ := sampleRead(t, filepath.Join(base, p)); got != want {
+			t.Errorf("%s: %q", p, got)
+		}
+	}
+}
+
+// A storage path that contains the staging directory is not copied into itself.
+func TestPVESamplesNeverDescendIntoTheStagingDirectory(t *testing.T) {
+	for _, prefixed := range []bool{false, true} {
+		name := map[bool]string{false: "plain", true: "prefix"}[prefixed]
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			staging := filepath.Join(root, "a-work", "staging")
+			if err := os.MkdirAll(staging, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sampleWrite(t, filepath.Join(root, "z-data", "a.log"), "A\n", 0o644)
+			sampleWrite(t, filepath.Join(root, "z-data", "sub", "b.log"), "B\n", 0o644)
+			cfg := GetDefaultCollectorConfig()
+			cfg.BackupSmallPVEBackups = true
+			cfg.MaxPVEBackupSizeBytes = 1 << 20
+			// The storage is reached through an alias, so the staging directory is not
+			// recognised by its path text.
+			alias := filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(root, alias); err != nil {
+				t.Fatal(err)
+			}
+			storagePath := alias
+			if prefixed {
+				cfg.SystemRootPrefix = filepath.Dir(alias)
+				storagePath = "/" + filepath.Base(alias)
+			}
+			c := NewCollector(newTestLogger(), cfg, staging, "pve", false)
+			st := pveStorageEntry{Name: "local", Path: storagePath, Type: "dir"}
+			if err := c.collectDetailedPVEBackups(context.Background(), st, filepath.Join(staging, "meta"), 0); err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			_ = filepath.WalkDir(filepath.Join(staging, "var/lib/pve-cluster/small_backups"), func(p string, d os.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					count++
+				}
+				return nil
+			})
+			if count != 2 {
+				t.Fatalf("staged %d samples, want 2", count)
+			}
+		})
+	}
+}

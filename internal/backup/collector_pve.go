@@ -1669,7 +1669,7 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 		item := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 
-		if c.shouldExclude(item.path) {
+		if c.shouldExclude(item.path) || c.isStagingDirPath(item.path) {
 			continue
 		}
 
@@ -1689,7 +1689,7 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 
 			name := entry.Name()
 			fullPath := filepath.Join(item.path, name)
-			if c.shouldExclude(fullPath) {
+			if c.shouldExclude(fullPath) || c.isWithinStagingDirAsText(fullPath) {
 				continue
 			}
 			if entry.IsDir() {
@@ -1913,8 +1913,23 @@ func matchPattern(name, pattern string) bool {
 	return matched
 }
 
+// isStagingDirPath reports whether path is the staging directory, however it was reached
+// (an alias, a symlinked parent, SYSTEM_ROOT_PREFIX): the two are compared as directories.
+func (c *Collector) isStagingDirPath(path string) bool {
+	if c.tempDir == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	c.stagingRoot()
+	return c.stagingInfo != nil && os.SameFile(info, c.stagingInfo)
+}
+
 // copyBackupSample stores src under destDir at its path below readRoot, so two samples
-// with one file name never share a staging file.
+// with one file name never share a staging file. A symlink anywhere between destDir and
+// the sample's parent refuses the copy: it would be followed as a directory.
 func (c *Collector) copyBackupSample(ctx context.Context, src, readRoot, destDir, description string) error {
 	rel, err := filepath.Rel(readRoot, src)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
@@ -1923,7 +1938,18 @@ func (c *Collector) copyBackupSample(ctx context.Context, src, readRoot, destDir
 	if err := c.ensureDir(destDir); err != nil {
 		return err
 	}
-	return c.safeCopyFile(ctx, src, filepath.Join(destDir, rel), description)
+	dest := filepath.Join(destDir, rel)
+	cur := destDir
+	for part := range strings.SplitSeq(filepath.Dir(rel), string(os.PathSeparator)) {
+		if part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("sample %s: %s is a symlink in the backup", src, cur)
+		}
+	}
+	return c.safeCopyFile(ctx, src, dest, description)
 }
 
 func (c *Collector) writePatternSummary(storage pveStorageEntry, analysisDir string, writers []*patternWriter, totalFiles, totalSize int64) (err error) {

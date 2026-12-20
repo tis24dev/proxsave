@@ -49,3 +49,34 @@ func TestCopyBackupSampleDryRunAndExclusion(t *testing.T) {
 		t.Fatalf("FilesSkipped=%d, want 1", got)
 	}
 }
+
+// A staged symlink resolving inside staging is not followed as a parent directory.
+func TestCopyBackupSampleRefusesASymlinkInTheParentChain(t *testing.T) {
+	l := newSampleLayout(t)
+	root := filepath.Join(l.storage, "root")
+	sampleWrite(t, filepath.Join(root, "a.log", "cron.d", "b.log"), "B\n", 0o644)
+	dest := filepath.Join(l.staging, "samples")
+	inside := filepath.Join(l.staging, "etc")
+	if err := os.MkdirAll(filepath.Join(inside, "cron.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(inside, "cron.d"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inside, filepath.Join(dest, "a.log")); err != nil {
+		t.Fatal(err)
+	}
+	c := NewCollector(newTestLogger(), GetDefaultCollectorConfig(), l.staging, "pve", false)
+	if err := c.copyBackupSample(context.Background(), filepath.Join(root, "a.log", "cron.d", "b.log"), root, dest, "sample"); err == nil {
+		t.Fatal("a destination under a staged symlink was written")
+	}
+	if _, err := os.Lstat(filepath.Join(inside, "cron.d", "b.log")); err == nil {
+		t.Fatal("the sample landed behind the symlink")
+	}
+	if fi, _ := os.Stat(filepath.Join(inside, "cron.d")); fi.Mode().Perm() != 0o750 {
+		t.Fatalf("directory changed to %v", fi.Mode())
+	}
+}
