@@ -65,6 +65,11 @@ func (w *restoreUIWorkflowRun) analyzeArchive() (bool, error) {
 		return false, nil
 	}
 
+	if errors.Is(err, errUnsafeRestoreArchive) {
+		// Not a failure to analyze: a full restore would write the very entries flagged.
+		return false, err
+	}
+
 	w.logger.Warning("Could not analyze categories: %v", err)
 	w.availableCategories = nil
 	w.decisionInfo = fallbackRestoreDecisionInfoFromManifest(w.candidate.Manifest)
