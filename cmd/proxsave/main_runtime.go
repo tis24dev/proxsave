@@ -404,6 +404,23 @@ func runLogLocation(args *cli.Args, cfg *config.Config) (dir, prefix string) {
 	return cfg.LogPath, "backup"
 }
 
+// ensureRunLogDir creates the folder of the run log. A daemon command's folder is
+// LOG_PATH/daemon by default, and LOG_PATH may be on a share another host writes: there
+// "daemon" is created and checked through an *os.Root on LOG_PATH, so a symlink planted in
+// its place that leads out of LOG_PATH is refused instead of followed. LOG_PATH itself and
+// any other folder are the operator's configuration and resolve as they always did. Every
+// step is bounded by FS_IO_TIMEOUT.
+func ensureRunLogDir(rt *appRuntime, logDir string) error {
+	timeout := fsIoTimeoutDuration(rt.cfg)
+	if logDir != filepath.Join(rt.cfg.LogPath, "daemon") {
+		return safefs.MkdirAll(rt.ctx, logDir, defaultDirPerm, timeout)
+	}
+	if err := safefs.MkdirAll(rt.ctx, rt.cfg.LogPath, defaultDirPerm, timeout); err != nil {
+		return err
+	}
+	return safefs.MkdirUnderRoot(rt.ctx, rt.cfg.LogPath, "daemon", defaultDirPerm, timeout)
+}
+
 func initializeRunLogFile(rt *appRuntime) {
 	rt.hostname = resolveHostname()
 	rt.startTime = rt.deps.now()
@@ -417,7 +434,7 @@ func initializeRunLogFile(rt *appRuntime) {
 	logFilePath := filepath.Join(logDir, logFileName)
 	// Bounded so a dead/stale LOG_PATH mount cannot wedge the run here, before the
 	// security preflight even starts, in an uninterruptible syscall.
-	if err := safefs.MkdirAll(rt.ctx, logDir, defaultDirPerm, fsIoTimeoutDuration(rt.cfg)); err != nil {
+	if err := ensureRunLogDir(rt, logDir); err != nil {
 		logging.Warning("Failed to create log directory %s: %v", logDir, err)
 		return
 	}

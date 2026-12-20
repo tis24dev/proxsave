@@ -1,0 +1,166 @@
+package safefs
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestOpenRegularRefusesWhatIsNotARegularFile(t *testing.T) {
+	dir := t.TempDir()
+	out := t.TempDir()
+	victim := filepath.Join(out, "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "reg"), []byte("r"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mustLink := func(old, name string) {
+		t.Helper()
+		if err := os.Symlink(old, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustLink(victim, "abs")
+	mustLink("reg", "rel")
+	mustLink(filepath.Join(out, "nope"), "dangling")
+	mustLink(out, "dirlink")
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	flag := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	for _, name := range []string{"abs", "rel", "dangling", "dirlink", "fifo", "dir"} {
+		f, err := OpenRegular(filepath.Join(dir, name), flag, 0o600)
+		if err == nil {
+			_ = f.Close()
+			t.Errorf("%s: opened, want a refusal", name)
+			continue
+		}
+		if !errors.Is(err, ErrNotRegular) {
+			t.Errorf("%s: err = %v, want ErrNotRegular", name, err)
+		}
+		if got := SystemErrorText(err); got != "not a regular file" {
+			t.Errorf("%s: cause text %q, want %q", name, got, "not a regular file")
+		}
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Errorf("victim changed: %q", b)
+	}
+	if _, err := os.Lstat(filepath.Join(out, "nope")); !os.IsNotExist(err) {
+		t.Errorf("a dangling link target was created: %v", err)
+	}
+}
+
+func TestOpenRegularOpensAndAppendsToARegularFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "log")
+	for _, want := range []string{"a", "b"} { // second open appends: no O_EXCL
+		f, err := OpenRegular(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatalf("OpenRegular: %v", err)
+		}
+		if _, err := f.WriteString(want); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, _ := os.ReadFile(path); string(b) != "ab" {
+		t.Fatalf("content %q, want %q", b, "ab")
+	}
+	fi, _ := os.Stat(path)
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %o", fi.Mode().Perm())
+	}
+}
+
+func TestOpenRegularClearsNonblock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	f, err := OpenRegular(path, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	rc, err := f.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flags uintptr
+	var errno syscall.Errno
+	if err := rc.Control(func(fd uintptr) {
+		flags, _, errno = syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFL, 0)
+	}); err != nil || errno != 0 {
+		t.Fatalf("fcntl: %v %v", err, errno)
+	}
+	if flags&syscall.O_NONBLOCK != 0 {
+		t.Fatal("O_NONBLOCK is still set on the descriptor")
+	}
+}
+
+func TestOpenRegularFifoWithAReaderIsStillRefused(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	done := make(chan error, 1)
+	go func() {
+		f, err := OpenRegular(fifo, os.O_WRONLY, 0)
+		if f != nil {
+			_ = f.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrNotRegular) {
+			t.Fatalf("err = %v, want ErrNotRegular", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OpenRegular blocked on a FIFO")
+	}
+}
+
+func TestMkdirUnderRoot(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	if err := MkdirUnderRoot(ctx, root, "daemon", 0o755, time.Second); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := MkdirUnderRoot(ctx, root, "daemon", 0o755, time.Second); err != nil {
+		t.Fatalf("existing directory: %v", err)
+	}
+
+	out := t.TempDir()
+	if err := os.Symlink(out, filepath.Join(root, "esc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := MkdirUnderRoot(ctx, root, "esc", 0o755, time.Second); err == nil {
+		t.Fatal("a symlink leaving the root was accepted")
+	}
+
+	if err := os.Mkdir(filepath.Join(root, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "inside")); err != nil {
+		t.Fatal(err)
+	}
+	if err := MkdirUnderRoot(ctx, root, "inside", 0o755, time.Second); err != nil {
+		t.Fatalf("a symlink that stays inside the root: %v", err)
+	}
+}

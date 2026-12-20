@@ -16,9 +16,12 @@ import (
 )
 
 // osOpenFile and fileWrite are indirected so tests can simulate a blocking/dead
-// log mount on the open and the write paths.
+// log mount on the open and the write paths. The default open refuses anything that is
+// not a regular file (safefs.OpenRegular): LOG_PATH may be on a share another host
+// writes, and a symlink, FIFO or device planted at the predictable log name must not be
+// followed or opened.
 var (
-	osOpenFile = os.OpenFile
+	osOpenFile = safefs.OpenRegular
 	fileWrite  = func(w io.Writer, s string) (int, error) { return fmt.Fprint(w, s) }
 )
 
@@ -211,7 +214,8 @@ func (l *Logger) OpenLogFile(logPath string) error {
 // worker goroutine; the caller falls back to stdout-only. Caller must hold l.mu.
 func (l *Logger) openFileBounded(logPath string) (*os.File, error) {
 	open := func() (*os.File, error) {
-		// O_SYNC forces immediate writes to disk (real-time, no buffering).
+		// O_SYNC forces immediate writes to disk (real-time, no buffering). No O_EXCL: an
+		// existing regular file is appended to (two commands in one second share a name).
 		return osOpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_SYNC, 0600)
 	}
 	if l.ioTimeout <= 0 {

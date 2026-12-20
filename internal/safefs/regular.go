@@ -1,0 +1,102 @@
+package safefs
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+// ErrNotRegular is the cause an open reports for an entry that is not a regular file: a
+// symlink, a FIFO, a device, a directory, a socket. Its text is the operator-visible
+// cause, so it stays a bare phrase.
+var ErrNotRegular = errors.New("not a regular file")
+
+// OpenRegular opens path for a directory another host can write to (a network share), and
+// refuses anything that is not a regular file. The final component is opened with
+// O_NOFOLLOW|O_NONBLOCK by openat on a descriptor of its directory, so it is never
+// resolved through a symlink (even one that stays inside the directory) and a planted
+// FIFO cannot block the open; the descriptor is then checked with fstat and O_NONBLOCK is
+// cleared again, so reads and writes behave as on an ordinary open. flag is the caller's
+// (O_CREATE and O_EXCL are honoured by the kernel; O_NOFOLLOW and O_NONBLOCK are added
+// here). A refusal is a *os.PathError wrapping ErrNotRegular.
+//
+// The directory part of path is the caller's configuration and is resolved normally; only
+// the final component is the share writer's.
+func OpenRegular(path string, flag int, perm os.FileMode) (*os.File, error) {
+	dir, base := filepath.Split(path)
+	if base == "" || base == "." || base == ".." {
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
+	}
+	if dir == "" {
+		dir = "."
+	}
+	parent, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = parent.Close() }()
+	return openRegularAt(parent, base, path, flag, perm)
+}
+
+// OpenRegularAt is OpenRegular on a directory the caller already holds open: name is a
+// single component of dir. path is only used to name the file in errors.
+func OpenRegularAt(dir *os.File, name, path string, flag int, perm os.FileMode) (*os.File, error) {
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
+	}
+	return openRegularAt(dir, name, path, flag, perm)
+}
+
+func openRegularAt(dir *os.File, base, path string, flag int, perm os.FileMode) (*os.File, error) {
+	fd, err := syscall.Openat(int(dir.Fd()), base, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
+	if err != nil {
+		// A symlink (ELOOP), a FIFO nobody reads (ENXIO) and a directory (EISDIR) fail the
+		// open itself: say what the entry is, not the errno that tells it apart.
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EISDIR) {
+			if fi, lerr := os.Lstat(filepath.Join(dir.Name(), base)); lerr == nil && !fi.Mode().IsRegular() {
+				return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+			}
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		_ = syscall.Close(fd)
+		return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		_ = syscall.Close(fd)
+		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+	}
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		_ = syscall.Close(fd)
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+// MkdirUnderRoot creates the directory name directly under root (an existing directory)
+// when it is not there, and refuses one that leaves root: an entry another host replaced
+// by a symlink to a directory elsewhere. It goes through an *os.Root on root, bounded by
+// timeout like every call here. A name that already is a directory inside root is fine.
+func MkdirUnderRoot(ctx context.Context, root, name string, perm os.FileMode, timeout time.Duration) error {
+	_, err := Run(ctx, "mkdir", filepath.Join(root, name), timeout, func() (struct{}, error) {
+		r, err := os.OpenRoot(root)
+		if err != nil {
+			return struct{}{}, err
+		}
+		defer func() { _ = r.Close() }()
+		if err := r.Mkdir(name, perm); err != nil && !errors.Is(err, os.ErrExist) {
+			return struct{}{}, err
+		}
+		sub, err := r.OpenRoot(name) // refuses a symlink that leaves root
+		if err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, sub.Close()
+	})
+	return err
+}
