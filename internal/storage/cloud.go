@@ -1298,7 +1298,7 @@ func (c *CloudStorage) Store(ctx context.Context, backupFile string, metadata *t
 			issues.add(StoreIssueSidecarNotSaved)
 			c.setLocalPermissions(ctx, backupFile, remoteFile, issues)
 		}
-		if primaryFailed && !errors.As(err, &verifyErr) {
+		if primaryFailed && !errors.As(err, &verifyErr) && c.localDir == "" {
 			c.removeFailedUpload(ctx, filename, remoteFile)
 		}
 		return &StorageError{
@@ -1331,9 +1331,11 @@ func (c *CloudStorage) Store(ctx context.Context, backupFile string, metadata *t
 // the listing counts every bundle as verified, and retention would keep it and delete
 // a good backup in its place. rclone 1.63 and later write to "<name>.<hash>.partial"
 // and remove it on SIGTERM, so there is usually nothing to delete. A copy that went
-// through and failed only its verification keeps its object: it may be good. The run
-// ctx may be the one that stopped the copy, so the delete is bounded by
-// RCLONE_TIMEOUT_CONNECTION instead.
+// through and failed only its verification keeps its object: it may be good. Only a
+// real remote needs this: with CLOUD_REMOTE a local directory the upload writes a temp
+// and renames it, so a failed copy leaves nothing at the final name, and a file already
+// there is not this copy's to delete. The run ctx may be the one that stopped the
+// copy, so the delete is bounded by RCLONE_TIMEOUT_CONNECTION instead.
 func (c *CloudStorage) removeFailedUpload(ctx context.Context, filename, remoteFile string) {
 	timeoutSeconds := c.config.RcloneTimeoutConnection
 	if timeoutSeconds <= 0 {
