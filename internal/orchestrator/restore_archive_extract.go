@@ -278,7 +278,9 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 			links.record(resolver, opts.destRoot, header)
 		}
 		stats.filesExtracted++
-		extractedSet[dedupCleanArchivePath(header.Name)] = true
+		if wrote {
+			extractedSet[dedupCleanArchivePath(header.Name)] = true
+		}
 		extractionLog.recordRestored(header.Name)
 		if opts.onExtracted != nil {
 			opts.onExtracted(header.Name)
