@@ -96,18 +96,29 @@ func encryptedBackupsOfSameHost(candidate *backupCandidate, scanned []*backupCan
 	n := 0
 	for _, c := range scanned {
 		m := candidateManifest(c)
-		if m != nil && statusFromManifest(m) == "encrypted" && sameHostKey(m) == want {
+		if m != nil && statusFromManifest(m) == "encrypted" && sameHostName(sameHostKey(m), want) {
 			n++
 		}
 	}
 	return n
 }
 
+// sameHostName reports whether two names can be one machine's: equal, or one of them
+// the short form of the other. A needless question costs less than a missing one.
+func sameHostName(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b || strings.HasPrefix(a, b+".") && !strings.Contains(b, ".") || strings.HasPrefix(b, a+".") && !strings.Contains(a, ".")
+}
+
+// sameHostKey is the manifest's host name as the list shows it, normalized; the name
+// comes from the storage, so invisible characters do not count.
 func sameHostKey(m *backup.Manifest) string {
 	if m == nil {
 		return ""
 	}
-	key := types.NormalizeHostname(m.Hostname)
+	key := types.NormalizeHostname(components.SanitizeLine(m.Hostname))
 	if key == unresolvedRunHostname {
 		return ""
 	}

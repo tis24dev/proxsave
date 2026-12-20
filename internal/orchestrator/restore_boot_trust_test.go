@@ -214,3 +214,23 @@ func TestKnownKernelParam_OnlyPlainCharacters(t *testing.T) {
 		}
 	}
 }
+
+// A parameter this host already has is not reported, known or not.
+func TestMergeKernelCmdline_ParameterTheTargetHasIsNotListed(t *testing.T) {
+	got := mergeKernelCmdline("quiet mitigations=off init=/x", "quiet mitigations=off")
+	if !reflect.DeepEqual(got.notKnown, []string{"init=/x"}) || got.merged != "quiet mitigations=off" {
+		t.Fatalf("notKnown = %q, merged = %q", got.notKnown, got.merged)
+	}
+}
+
+// A module family stops at the dot: another module whose name starts alike is not known.
+func TestKnownKernelParam_FamiliesEndAtTheDot(t *testing.T) {
+	for _, p := range bootKnownKernelParamPrefixes {
+		if p == "vfio" {
+			continue
+		}
+		if tok := strings.TrimSuffix(p, ".") + "x.y=1"; knownKernelParam(tok) {
+			t.Errorf("%s is carried", tok)
+		}
+	}
+}

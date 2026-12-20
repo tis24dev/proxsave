@@ -253,3 +253,40 @@ func TestRestoreUnresolvedHostNameNeverMatches(t *testing.T) {
 		t.Fatalf("confirmations = %d, want 0", len(ui.confirms))
 	}
 }
+
+// The name is compared as the list shows it, and a short name matches its long one: both
+// are names one machine answers to, and the name comes from the storage.
+func TestRestoreSameHostUnderAnotherSpellingAsks(t *testing.T) {
+	for _, tc := range []struct {
+		enc, plain string
+		want       int
+	}{
+		{"pve1", "pve1\a", 1}, {"pve1", "pve1\u200b", 1}, {"pve1", "\x1b[0mpve1", 1},
+		{"pve1", "pve1.home.arpa", 1}, {"pve1.home.arpa", "pve1", 1},
+		{"pve1.a.lan", "pve1.b.lan", 0}, {"pve1", "pve10", 0}, {"unknown", "unknown.lan", 0},
+	} {
+		ui, _, _ := runPrepare(t, false, "plain.tar.xz", false,
+			backupSpec{"enc.tar.xz.age", tc.enc, "age"},
+			backupSpec{"plain.tar.xz", tc.plain, "none"})
+		if len(ui.confirms) != tc.want {
+			t.Errorf("encrypted %q, plain %q: %d questions, want %d", tc.enc, tc.plain, len(ui.confirms), tc.want)
+		}
+	}
+}
+
+// failingConfirmUI stands for a question that could not be asked.
+type failingConfirmUI struct{ *fakeRestoreWorkflowUI }
+
+func (failingConfirmUI) ConfirmAction(context.Context, string, string, string, string, time.Duration, bool) (bool, error) {
+	return false, errAskFailed
+}
+
+var errAskFailed = errors.New("no terminal")
+
+func TestRestoreQuestionThatFailsKeepsItsError(t *testing.T) {
+	cand := &backupCandidate{Manifest: &backup.Manifest{Hostname: "pve1", EncryptionMode: "none"}}
+	err := confirmUnencryptedRestore(context.Background(), &config.Config{EncryptArchive: true}, logging.New(types.LogLevelError, false), failingConfirmUI{&fakeRestoreWorkflowUI{}}, cand, nil)
+	if !errors.Is(err, errAskFailed) {
+		t.Fatalf("err = %v, want the error of the question", err)
+	}
+}

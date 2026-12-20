@@ -245,14 +245,15 @@ func mergeKernelCmdline(source, target string) kernelCmdlineMerge {
 			continue
 		}
 		seen[tok] = true
+		if targetTokens[tok] {
+			continue
+		}
 		if !knownKernelParam(tok) {
 			res.notKnown = append(res.notKnown, tok)
 			continue
 		}
 		if targetKeys[key] {
-			if !targetTokens[tok] {
-				res.kept = append(res.kept, tok)
-			}
+			res.kept = append(res.kept, tok)
 			continue
 		}
 		res.added = append(res.added, tok)
