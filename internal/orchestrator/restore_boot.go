@@ -198,15 +198,15 @@ var bootKnownKernelParamPrefixes = []string{
 	"processor.", "intel_idle.",
 }
 
+// kernelParamPlainChars are the characters a carried parameter may hold.
+const kernelParamPlainChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:=+/@%-"
+
 // knownKernelParam reports whether a token is on the list of parameters ProxSave
-// carries. A token with a quote, a backtick, $, a backslash, a control character or a
-// non-ASCII character is never carried: it cannot be written to either bootloader
-// file with certainty.
+// carries. A token with any character outside kernelParamPlainChars is never carried:
+// grub-mkconfig writes it unquoted into grub.cfg, which GRUB reads as a script.
 func knownKernelParam(token string) bool {
-	for _, r := range token {
-		if r < 0x20 || r > 0x7e || r == '"' || r == '`' || r == '$' || r == '\\' {
-			return false
-		}
+	if strings.Trim(token, kernelParamPlainChars) != "" {
+		return false
 	}
 	key := kernelParamKey(token)
 	if key == "initcall_blacklist" {

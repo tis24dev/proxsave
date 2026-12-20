@@ -194,3 +194,23 @@ func TestBootLinesCarryNoRawControlCharacters(t *testing.T) {
 		}
 	}
 }
+
+// grub-mkconfig writes the parameters unquoted into grub.cfg, which GRUB reads as a
+// script: a separator in a known parameter would start a GRUB command.
+func TestKnownKernelParam_OnlyPlainCharacters(t *testing.T) {
+	for _, c := range []string{";", "#", "'", "{", "}", "|", "&", "<", ">", "(", ")", "*", "?", "[", "]", "!", "~", "^", " ", "\t", "\n", "\"", "`", "$", "\\", "\x7f", "é"} {
+		if knownKernelParam("iommu=pt" + c + "x") {
+			t.Errorf("a token with %q is carried", c)
+		}
+	}
+	for _, tok := range []string{
+		"intel_iommu=on", "iommu=pt", "vfio-pci.ids=10de:1b80,10de:10f0", "console=ttyS0,115200n8", "isolcpus=2-3,6",
+		"video=HDMI-A-1:1920x1080@60", "video=efifb:off", "pci=realloc=off", "pcie_acs_override=downstream,multifunction",
+		"nvme_core.default_ps_max_latency_us=0", "kvm.ignore_msrs=1", "net.ifnames=0", "initcall_blacklist=sysfb_init",
+		"nouveau.config=NvClkMode=15+x", "quiet",
+	} {
+		if !knownKernelParam(tok) {
+			t.Errorf("%s is not carried", tok)
+		}
+	}
+}
