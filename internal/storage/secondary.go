@@ -244,8 +244,13 @@ func (s *SecondaryStorage) Store(ctx context.Context, backupFile string, metadat
 		failedAssoc := make([]string, 0)
 
 		for _, srcFile := range associatedFiles {
-			if _, err := safefs.Stat(ctx, srcFile, fsIoTimeout(s.config)); err != nil {
+			// Lstat, not Stat: a sidecar that is not a regular file (a symlink another
+			// host planted on the share) is not copied.
+			if fi, err := safefs.Lstat(ctx, srcFile, fsIoTimeout(s.config)); err != nil {
 				continue // Skip if doesn't exist
+			} else if !fi.Mode().IsRegular() {
+				s.logger.Debug("Secondary Storage: copy - skipping sidecar %s: not a regular file", filepath.Base(srcFile))
+				continue
 			}
 
 			destAssocFile := filepath.Join(s.basePath, filepath.Base(srcFile))
@@ -321,6 +326,10 @@ var secondaryCloseSourceFile = func(f *os.File) error { return f.Close() }
 // make it fail.
 var secondaryChmod = safefs.Chmod
 
+// secondaryOpenSource opens the source of a copy: no symlink is followed and only a
+// regular file is accepted. A seam so a test can make the open hang like a dead mount.
+var secondaryOpenSource = safefs.OpenRegular
+
 // copyFile copies a file using Go's io.Copy. modeFailed, when not nil, is told about a
 // copy that was committed without the source mode (the chmod failed). On a FAT-family
 // filesystem the source mode is not mirrored: there are no Unix permissions to set.
@@ -334,10 +343,37 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	// any of them in an uninterruptible syscall.
 	to := fsIoTimeout(s.config)
 
-	sourceInfo, err := safefs.Stat(ctx, src, to)
+	// The source is opened once, without following a symlink and only if it is a regular
+	// file: BACKUP_PATH may be on a share another host writes, and a sidecar swapped for a
+	// symlink must not have the file it names copied. Its mode and times are the
+	// descriptor's own.
+	sourceFile, err := safefs.Run(ctx, "secondary-open-src", src, to, func() (*os.File, error) {
+		return secondaryOpenSource(src, os.O_RDONLY, 0)
+	})
 	if err != nil {
+		return fmt.Errorf("failed to open source file %s: %w", src, err)
+	}
+	sourceInfo, err := sourceFile.Stat()
+	if err != nil {
+		_ = sourceFile.Close()
 		return fmt.Errorf("failed to stat source file %s: %w", src, err)
 	}
+	defer func() {
+		if sourceFile == nil { // abandoned copy worker may still hold this fd
+			return
+		}
+		// Best-effort read-side cleanup: on the success path the destination has
+		// already been durably renamed into place before this runs, so a failed or
+		// timed-out close of the read-only source must NOT turn a committed copy
+		// into a reported failure (that would drive misleading retries / duplicate
+		// backups). On the error paths err is already set, so this never masks a
+		// pre-commit failure either.
+		if _, closeErr := safefs.Run(ctx, "secondary-close-src", src, to, func() (struct{}, error) {
+			return struct{}{}, secondaryCloseSourceFile(sourceFile)
+		}); closeErr != nil {
+			s.logger.Debug("Secondary storage: failed to close source file %s: %v", src, closeErr)
+		}
+	}()
 
 	destDir := filepath.Dir(dest)
 	if err := safefs.MkdirAll(ctx, destDir, 0700, to); err != nil {
@@ -365,26 +401,6 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	}()
 
 	start := time.Now()
-	sourceFile, err := safefs.Open(ctx, src, to)
-	if err != nil {
-		return fmt.Errorf("failed to open source file %s: %w", src, err)
-	}
-	defer func() {
-		if sourceFile == nil { // abandoned copy worker may still hold this fd
-			return
-		}
-		// Best-effort read-side cleanup: on the success path the destination has
-		// already been durably renamed into place before this runs, so a failed or
-		// timed-out close of the read-only source must NOT turn a committed copy
-		// into a reported failure (that would drive misleading retries / duplicate
-		// backups). On the error paths err is already set, so this never masks a
-		// pre-commit failure either.
-		if _, closeErr := safefs.Run(ctx, "secondary-close-src", src, to, func() (struct{}, error) {
-			return struct{}{}, secondaryCloseSourceFile(sourceFile)
-		}); closeErr != nil {
-			s.logger.Debug("Secondary storage: failed to close source file %s: %v", src, closeErr)
-		}
-	}()
 
 	// Stream the bytes under a per-chunk stall budget so a mount dying mid-copy
 	// cannot wedge Read/Write in an uninterruptible (D-state) syscall. The copy

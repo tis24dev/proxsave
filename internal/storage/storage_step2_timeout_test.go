@@ -24,22 +24,22 @@ func TestSecondaryCopyFileMidStreamWedge(t *testing.T) {
 		t.Skipf("mkfifo unsupported: %v", err)
 	}
 
-	releaseWriter := make(chan struct{})
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
-		if err != nil {
-			return
-		}
-		defer func() { _ = w.Close() }()
-		_, _ = w.Write([]byte("first chunk delivered, then the mount wedges"))
-		<-releaseWriter // keep the write end open (no EOF) so the next Read blocks
-	}()
-	t.Cleanup(func() {
-		close(releaseWriter)
-		<-writerDone
-	})
+	// The source is a FIFO stood in for a wedged mount; the production open refuses a
+	// FIFO, so the open seam hands it over. Both ends are held read-write, so nothing
+	// blocks on open, the first chunk is there, and the next read never sees EOF.
+	w, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	if _, err := w.Write([]byte("first chunk delivered, then the mount wedges")); err != nil {
+		t.Fatal(err)
+	}
+	prevOpen := secondaryOpenSource
+	t.Cleanup(func() { secondaryOpenSource = prevOpen })
+	secondaryOpenSource = func(path string, _ int, _ os.FileMode) (*os.File, error) {
+		return os.OpenFile(path, os.O_RDWR, 0)
+	}
 
 	cfg := &config.Config{SecondaryEnabled: true, SecondaryPath: dir, FsIoTimeoutSeconds: 1}
 	s, err := NewSecondaryStorage(cfg, newTestLogger(), "")

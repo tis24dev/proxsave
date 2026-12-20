@@ -129,3 +129,62 @@ func (f createTempFailFS) CreateTemp(dir, pattern string) (*os.File, error) {
 	}
 	return f.FS.CreateTemp(dir, pattern)
 }
+
+// createBundle reads the members of a backup set from BACKUP_PATH, which may be on a share
+// another host writes: a member replaced by a symlink must not put the file it names into
+// the bundle.
+func bundleFixture(t *testing.T) (o *Orchestrator, archive string) {
+	t.Helper()
+	dir := t.TempDir()
+	archive = filepath.Join(dir, "h-backup-20261220-020000.tar")
+	for _, f := range []string{archive, archive + ".sha256", archive + ".metadata"} {
+		if err := os.WriteFile(f, []byte("data "+filepath.Base(f)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return New(newTestLogger(), false), archive
+}
+
+func TestCreateBundleRefusesARequiredMemberThatIsASymlink(t *testing.T) {
+	o, archive := bundleFixture(t)
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("TOP SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(archive + ".sha256"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, archive+".sha256"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := o.createBundle(context.Background(), archive)
+	want := filepath.Base(archive) + ".sha256: not a regular file"
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want it to contain %q", err, want)
+	}
+	if _, serr := os.Stat(archive + ".bundle.tar"); !os.IsNotExist(serr) {
+		t.Fatalf("a bundle was left behind: %v", serr)
+	}
+}
+
+func TestCreateBundleSkipsAnOptionalMemberThatIsASymlink(t *testing.T) {
+	o, archive := bundleFixture(t)
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("TOP SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, archive+".metadata.sha256"); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := o.createBundle(context.Background(), archive)
+	if err != nil {
+		t.Fatalf("createBundle: %v", err)
+	}
+	b, err := os.ReadFile(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "TOP SECRET") || strings.Contains(string(b), ".metadata.sha256") {
+		t.Fatal("the bundle carries the symlinked optional member")
+	}
+}

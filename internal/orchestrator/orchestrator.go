@@ -775,22 +775,7 @@ func (o *Orchestrator) createBundle(ctx context.Context, archivePath string) (bu
 		base,
 	}
 
-	metaChecksum := base + ".metadata.sha256"
-	if _, err := fs.Stat(filepath.Join(dir, metaChecksum)); err == nil {
-		associated = append([]string{associated[0], metaChecksum}, associated[1:]...)
-	}
-
-	for _, file := range associated[:3] {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		if _, err := fs.Stat(filepath.Join(dir, file)); err != nil {
-			return "", fmt.Errorf("associated file not found: %s: %w", file, err)
-		}
-	}
-
 	bundlePath = archivePath + ".bundle.tar"
-	logger.Debug("Creating bundle with native Go tar: %s (files: %v)", bundlePath, associated)
 
 	// Write to a temporary file in the target directory and rename on success.
 	outFile, err := fs.CreateTemp(dir, fmt.Sprintf("%s.tmp-*", filepath.Base(bundlePath)))
@@ -814,6 +799,50 @@ func (o *Orchestrator) createBundle(ctx context.Context, archivePath string) (bu
 		}
 	}()
 
+	// BACKUP_PATH may be on a share another host writes: every member is opened once,
+	// without following a symlink and only if it is a regular file, and read and
+	// described through that descriptor. A required member that is not a regular file
+	// fails the bundle; the optional .metadata.sha256 is left out.
+	members := make(map[string]*os.File, 4)
+	defer func() {
+		for _, f := range members {
+			_ = f.Close()
+		}
+	}()
+	openMember := func(file string) error {
+		f, err := safefs.OpenRegularVia(fs.OpenFile, filepath.Join(dir, file), os.O_RDONLY, 0)
+		if err != nil {
+			if errors.Is(err, safefs.ErrNotRegular) {
+				return fmt.Errorf("%s: %w", file, safefs.ErrNotRegular)
+			}
+			return err
+		}
+		members[file] = f
+		return nil
+	}
+
+	metaChecksum := base + ".metadata.sha256"
+	switch err := openMember(metaChecksum); {
+	case err == nil:
+		associated = append([]string{associated[0], metaChecksum}, associated[1:]...)
+	case errors.Is(err, safefs.ErrNotRegular):
+		logger.Debug("Bundle: leaving out %s: not a regular file", metaChecksum)
+	}
+
+	for _, file := range []string{base + ".metadata", base + ".sha256", base} {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err := openMember(file); err != nil {
+			if errors.Is(err, safefs.ErrNotRegular) {
+				return "", err
+			}
+			return "", fmt.Errorf("associated file not found: %s: %w", file, err)
+		}
+	}
+
+	logger.Debug("Creating bundle with native Go tar: %s (files: %v)", bundlePath, associated)
+
 	tw = tar.NewWriter(outFile)
 
 	// Add each associated file to the tar archive
@@ -821,10 +850,10 @@ func (o *Orchestrator) createBundle(ctx context.Context, archivePath string) (bu
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		filePath := filepath.Join(dir, filename)
+		file := members[filename]
 
-		// Get file info
-		fileInfo, err := fs.Stat(filePath)
+		// Get file info (of the descriptor that is read below)
+		fileInfo, err := file.Stat()
 		if err != nil {
 			return "", fmt.Errorf("failed to stat %s: %w", filename, err)
 		}
@@ -842,17 +871,8 @@ func (o *Orchestrator) createBundle(ctx context.Context, archivePath string) (bu
 		}
 
 		// Write file content
-		file, err := fs.Open(filePath)
-		if err != nil {
-			return "", fmt.Errorf("failed to open %s: %w", filename, err)
-		}
-
 		if _, err := io.Copy(tw, &contextReader{ctx: ctx, r: file}); err != nil {
-			_ = file.Close()
 			return "", fmt.Errorf("failed to write %s to tar: %w", filename, err)
-		}
-		if err := file.Close(); err != nil {
-			return "", fmt.Errorf("failed to close %s: %w", filename, err)
 		}
 	}
 

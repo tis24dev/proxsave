@@ -51,6 +51,14 @@ func (f *trackingBundleFS) Open(path string) (*os.File, error) {
 	return f.FS.Open(path)
 }
 
+// OpenFile is how createBundle opens a member now (O_NOFOLLOW, regular check).
+func (f *trackingBundleFS) OpenFile(path string, flag int, perm os.FileMode) (*os.File, error) {
+	if err, ok := f.openErr[filepath.Clean(path)]; ok {
+		return nil, err
+	}
+	return f.FS.OpenFile(path, flag, perm)
+}
+
 func (f *trackingBundleFS) Rename(oldpath, newpath string) error {
 	if f.renameErr != nil {
 		return f.renameErr

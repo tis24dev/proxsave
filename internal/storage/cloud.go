@@ -1233,7 +1233,14 @@ func (c *CloudStorage) Store(ctx context.Context, backupFile string, metadata *t
 		}
 
 		for _, srcFile := range associatedFiles {
-			if _, err := safefs.Stat(ctx, srcFile, c.fsIoTimeout()); err != nil {
+			fi, err := safefs.Lstat(ctx, srcFile, c.fsIoTimeout())
+			if err == nil && !fi.Mode().IsRegular() {
+				// BACKUP_PATH may be on a share another host writes: a sidecar replaced by a
+				// symlink is not uploaded in the place of the sidecar.
+				c.logger.Debug("Cloud Storage: upload - skipping sidecar %s: not a regular file", filepath.Base(srcFile))
+				continue
+			}
+			if err != nil {
 				// A dead mount must not wedge the store, so a timeout still skips the sidecar,
 				// but a TIMEOUT is not a MISSING file: surface it so a silently-dropped sidecar
 				// is visible instead of looking absent (F08-08).
