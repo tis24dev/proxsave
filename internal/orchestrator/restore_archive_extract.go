@@ -6,8 +6,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -308,7 +310,17 @@ func revalidateExtractedLinks(opts restoreArchiveOptions, links extractedLinks, 
 		opts.logger.Debug("Symlinks of %s not judged again: %v", opts.destRoot, err)
 		return
 	}
-	for _, location := range symlinksBelow(root) {
+	locations, unreadable := symlinksBelow(root)
+	for _, readErr := range unreadable {
+		below := root
+		if pathErr, ok := errors.AsType[*fs.PathError](readErr); ok {
+			below = pathErr.Path
+		}
+		opts.logger.Debug("Links below %s could not be listed, so they were not judged again: %v", below, readErr)
+		opts.logger.Warning("Failed to judge the links below %s: %v", below, readErr)
+		stats.filesFailed++
+	}
+	for _, location := range locations {
 		target, err := restoreFS.Readlink(location)
 		if err != nil {
 			continue
@@ -333,23 +345,31 @@ func revalidateExtractedLinks(opts restoreArchiveOptions, links extractedLinks, 
 	}
 }
 
-// symlinksBelow lists the symlinks in the tree at dir, without following any.
-func symlinksBelow(dir string) []string {
+// symlinksBelow lists the symlinks in the tree at dir, without following any. A
+// directory it cannot read is not skipped silently: it is returned as an error (a
+// *fs.PathError naming the directory) and the walk goes on with the rest of the tree.
+func symlinksBelow(dir string) ([]string, []error) {
 	entries, err := restoreFS.ReadDir(dir)
 	if err != nil {
-		return nil
+		if _, ok := errors.AsType[*fs.PathError](err); !ok {
+			err = &fs.PathError{Op: "readdir", Path: dir, Err: err}
+		}
+		return nil, []error{err}
 	}
 	var found []string
+	var failed []error
 	for _, e := range entries {
 		p := filepath.Join(dir, e.Name())
 		switch {
 		case e.Type()&os.ModeSymlink != 0:
 			found = append(found, p)
 		case e.IsDir():
-			found = append(found, symlinksBelow(p)...)
+			below, belowErrs := symlinksBelow(p)
+			found = append(found, below...)
+			failed = append(failed, belowErrs...)
 		}
 	}
-	return found
+	return found, failed
 }
 
 func isDedupManifestEntry(name string) bool {
