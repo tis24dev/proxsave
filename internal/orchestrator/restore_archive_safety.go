@@ -54,16 +54,6 @@ func restoreEntryCleanName(name string) string {
 	return clean
 }
 
-// properAncestors lists the cleaned names above a cleaned name, shortest first.
-func properAncestors(clean string) []string {
-	parts := strings.Split(clean, "/")
-	out := make([]string, 0, len(parts))
-	for i := 1; i < len(parts); i++ {
-		out = append(out, strings.Join(parts[:i], "/"))
-	}
-	return out
-}
-
 // findUnsafeRestoreEntries returns the entries that could be written outside the
 // paths they name: a ".." segment in the name (or in a hardlink's link name), or a
 // path that passes through a symlink of the same archive, wherever in the archive
@@ -99,8 +89,15 @@ func findUnsafeRestoreEntries(entries []restoreArchiveEntry, legacyPrefix string
 		}
 	}
 	throughLink := func(clean string, includeSelf bool) string {
-		for _, anc := range properAncestors(clean) {
-			if stored, ok := links[anc]; ok {
+		if len(links) == 0 {
+			return ""
+		}
+		// Proper ancestors, shortest first, as substrings of clean: no allocation.
+		for i := 0; i < len(clean); i++ {
+			if clean[i] != '/' {
+				continue
+			}
+			if stored, ok := links[clean[:i]]; ok {
 				return stored
 			}
 		}
