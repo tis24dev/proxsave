@@ -79,10 +79,10 @@ func TestMergeKernelCmdline(t *testing.T) {
 		},
 		{
 			name:       "memory map, CMA, core split and kdump parameters never carried",
-			source:     "mem=64G memmap=2G$0x80000000 memmap=exactmap crashkernel=512M-:192M kernelcore=4G movablecore=8G cma=256M@0-4G hugetlb_cma=8G zfs.zfs_arc_min=1073741824 sysctl.vm.nr_hugepages=512 mem_encrypt=on transparent_hugepage=madvise",
+			source:     "mem=64G memmap=2G$0x80000000 memmap=exactmap crashkernel=512M-:192M kernelcore=4G movablecore=8G cma=256M@0-4G hugetlb_cma=8G zfs.zfs_arc_min=1073741824 sysctl.vm.nr_hugepages=512 amd_iommu=on iommu=pt",
 			target:     pveTestGrubDefault,
-			wantMerged: "quiet mem_encrypt=on transparent_hugepage=madvise",
-			wantAdded:  []string{"mem_encrypt=on", "transparent_hugepage=madvise"},
+			wantMerged: "quiet amd_iommu=on iommu=pt",
+			wantAdded:  []string{"amd_iommu=on", "iommu=pt"},
 		},
 		{
 			name:       "key on both sides with different values: target wins",
@@ -114,11 +114,10 @@ func TestMergeKernelCmdline(t *testing.T) {
 			wantAdded:  []string{"console=tty0", "console=ttyS0,115200"},
 		},
 		{
-			name:       "quoted value kept whole",
+			name:       "quoted value never carried",
 			source:     `quiet dyndbg="file drivers/pci/* +p"`,
 			target:     "quiet",
-			wantMerged: `quiet dyndbg="file drivers/pci/* +p"`,
-			wantAdded:  []string{`dyndbg="file drivers/pci/* +p"`},
+			wantMerged: "quiet",
 		},
 		{
 			name:       "arguments for init after -- are not kernel parameters",

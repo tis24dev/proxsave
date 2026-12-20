@@ -244,3 +244,12 @@ func TestRestoreManifestClaimingAgeForPlaintextFailsAtDecryption(t *testing.T) {
 		t.Fatalf("confirmations = %d, want 0", len(ui.confirms))
 	}
 }
+
+func TestRestoreUnresolvedHostNameNeverMatches(t *testing.T) {
+	ui, _, _ := runPrepare(t, false, "plain.tar.xz", false,
+		backupSpec{"enc.tar.xz.age", "unknown", "age"},
+		backupSpec{"plain.tar.xz", "unknown", "none"})
+	if len(ui.confirms) != 0 {
+		t.Fatalf("confirmations = %d, want 0", len(ui.confirms))
+	}
+}
