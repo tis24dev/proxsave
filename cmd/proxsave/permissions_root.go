@@ -1,0 +1,176 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// sharedFsMagic are the filesystems whose directory entries a remote writer controls.
+var sharedFsMagic = map[int64]bool{
+	0x6969:     true, // NFS
+	0xFF534D42: true, // CIFS
+	0xFE534D42: true, // SMB2
+	0x00C36400: true, // Ceph
+	0x65735546: true, // FUSE
+	0x01021997: true, // 9p
+}
+
+// dirIsShared reports whether the directory held by fd is on a filesystem whose entries a
+// remote writer controls, and dirDevice gives its st_dev. Package vars so a test can stand
+// a local directory in for a share: no unprivileged test can mount one.
+var (
+	dirIsShared = func(fd int) (bool, error) {
+		var st syscall.Statfs_t
+		if err := syscall.Fstatfs(fd, &st); err != nil {
+			return false, err
+		}
+		return sharedFsMagic[int64(st.Type)], nil
+	}
+	dirDevice = func(fd int) (uint64, error) {
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err != nil {
+			return 0, err
+		}
+		return uint64(st.Dev), nil
+	}
+)
+
+// errNotADirectory is a configured path that resolves to something that is not a directory.
+var errNotADirectory = errors.New("not a directory")
+
+// heldDir is a configured directory resolved through held descriptors.
+type heldDir struct {
+	fd int
+	// real is the directory's own path as the kernel reports it.
+	real string
+	// leavesShare is true when the path went through a symlink that sits in a directory
+	// on a network or FUSE filesystem and the directory it finally resolves to is on
+	// another device than that directory: a link the share's writers can plant, leading
+	// out of the share.
+	leavesShare bool
+}
+
+func (h *heldDir) close() { _ = syscall.Close(h.fd) }
+
+// procFdPath is the path of a held descriptor: the held directory itself, not a name.
+func procFdPath(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
+
+const (
+	oPath         = 0x200000 // O_PATH on Linux; the syscall package does not export it
+	maxPathLinks  = 40
+	heldDirFlags  = oPath | syscall.O_DIRECTORY | syscall.O_CLOEXEC
+	heldNameFlags = oPath | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+)
+
+// resolveHeldDir resolves dir one component at a time from held directory descriptors
+// (openat with O_PATH|O_NOFOLLOW), so no component is looked up by path twice and a
+// component swapped during the resolution cannot redirect it. A symlink found in a local
+// directory is the operator's own: its target is spliced in and checked the same way (40
+// links at most). A symlink found in a directory on a network or FUSE filesystem is a
+// link the share's writers can plant: it is followed, and the resolution is flagged
+// (leavesShare) when the final directory is on another device than the one that held the
+// link. ".." is opened physically from the held directory, never cleaned away from the
+// text of a target.
+func resolveHeldDir(dir string) (*heldDir, error) {
+	start := "/"
+	if !strings.HasPrefix(dir, "/") {
+		start = "."
+	}
+	cur, err := syscall.Open(start, heldDirFlags, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: dir, Err: err}
+	}
+	fail := func(name string, err error) (*heldDir, error) {
+		_ = syscall.Close(cur)
+		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
+	}
+	pending := splitPathComponents(dir)
+	links := 0
+	var sharedDevs []uint64
+	for len(pending) > 0 {
+		name := pending[0]
+		pending = pending[1:]
+		next, err := syscall.Openat(cur, name, heldNameFlags, 0)
+		if err != nil {
+			return fail(name, err)
+		}
+		var st syscall.Stat_t
+		if err := syscall.Fstat(next, &st); err != nil {
+			_ = syscall.Close(next)
+			return fail(name, err)
+		}
+		switch st.Mode & syscall.S_IFMT {
+		case syscall.S_IFDIR:
+			_ = syscall.Close(cur)
+			cur = next
+		case syscall.S_IFLNK:
+			_ = syscall.Close(next)
+			target, err := os.Readlink(procFdPath(cur) + "/" + name)
+			if err != nil {
+				return fail(name, err)
+			}
+			shared, err := dirIsShared(cur)
+			if err != nil {
+				return fail(name, err)
+			}
+			if shared {
+				dev, err := dirDevice(cur)
+				if err != nil {
+					return fail(name, err)
+				}
+				sharedDevs = append(sharedDevs, dev)
+			}
+			if links++; links > maxPathLinks {
+				return fail(name, syscall.ELOOP)
+			}
+			if strings.HasPrefix(target, "/") {
+				root, err := syscall.Open("/", heldDirFlags, 0)
+				if err != nil {
+					return fail(name, err)
+				}
+				_ = syscall.Close(cur)
+				cur = root
+			}
+			pending = append(splitPathComponents(target), pending...)
+		default:
+			_ = syscall.Close(next)
+			if len(pending) > 0 {
+				return fail(name, syscall.ENOTDIR)
+			}
+			_ = syscall.Close(cur)
+			return nil, errNotADirectory
+		}
+	}
+	real, err := os.Readlink(procFdPath(cur))
+	if err != nil {
+		return fail(dir, err)
+	}
+	held := &heldDir{fd: cur, real: real}
+	if len(sharedDevs) > 0 {
+		dev, err := dirDevice(cur)
+		if err != nil {
+			return fail(dir, err)
+		}
+		for _, d := range sharedDevs {
+			if d != dev {
+				held.leavesShare = true
+			}
+		}
+	}
+	return held, nil
+}
+
+// splitPathComponents splits a path on "/" without cleaning it: ".." stays where it is,
+// to be opened physically; empty and "." components are dropped.
+func splitPathComponents(p string) []string {
+	var out []string
+	for _, c := range strings.Split(p, "/") {
+		if c != "" && c != "." {
+			out = append(out, c)
+		}
+	}
+	return out
+}

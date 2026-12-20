@@ -20,6 +20,7 @@ import (
 	"github.com/tis24dev/proxsave/internal/security"
 	"github.com/tis24dev/proxsave/internal/storage"
 	"github.com/tis24dev/proxsave/internal/types"
+	"github.com/tis24dev/proxsave/internal/ui/theme"
 )
 
 // fsIoTimeoutDuration converts the configured FS_IO_TIMEOUT into a per-operation
@@ -78,11 +79,11 @@ func applyBackupPermissionsOutcome(ctx context.Context, cfg *config.Config, logg
 	// A disabled secondary keeps its configured paths, and walking them chowned a
 	// directory the backup no longer uses (the Bash version gated this on the flag).
 	secondaryPath, secondaryLogPath := cfg.ActiveSecondaryPaths()
-	dirs := []string{
-		strings.TrimSpace(cfg.BackupPath),
-		strings.TrimSpace(cfg.LogPath),
-		strings.TrimSpace(secondaryPath),
-		strings.TrimSpace(secondaryLogPath),
+	dirs := []struct{ name, path string }{
+		{"BACKUP_PATH", strings.TrimSpace(cfg.BackupPath)},
+		{"LOG_PATH", strings.TrimSpace(cfg.LogPath)},
+		{"SECONDARY_PATH", strings.TrimSpace(secondaryPath)},
+		{"SECONDARY_LOG_PATH", strings.TrimSpace(secondaryLogPath)},
 	}
 
 	// Bounded + dry-run-aware detector (parity with the security preflight): a
@@ -94,8 +95,8 @@ func applyBackupPermissionsOutcome(ctx context.Context, cfg *config.Config, logg
 		storage.WithProbeOwner(uid, gid, backup.SharedArtifactFilePerm),
 	)
 
-	for _, dir := range dirs {
-		dir = strings.TrimSpace(dir)
+	for _, entry := range dirs {
+		dir := strings.TrimSpace(entry.path)
 		if dir == "" {
 			continue
 		}
@@ -104,75 +105,96 @@ func applyBackupPermissionsOutcome(ctx context.Context, cfg *config.Config, logg
 			outcome.documentedSkip = true
 			continue
 		}
-
-		// The bounded walk Lstats its root and never follows a symlink, so a configured
-		// directory that is a symlink was walked as a leaf: only the link was chowned.
-		// The configured root alone is resolved; symlinks inside it stay unfollowed.
-		// A failure to resolve it is a failure to read it, reported as the stat is.
-		root, err := safefs.Run(ctx, "evalsymlinks", dir, timeout, func() (string, error) {
-			return filepath.EvalSymlinks(dir)
-		})
-		var info fs.FileInfo
-		if err == nil {
-			info, err = safefs.Stat(ctx, root, timeout)
-		}
-		if err != nil {
-			switch {
-			case errors.Is(err, safefs.ErrTimeout):
-				logger.Warning("Permissions: stat of %s timed out after %s; skipping (dead/stale mount?)", dir, timeout)
-				outcome.skipped = append(outcome.skipped, dir+" could not be read")
-			case os.IsNotExist(err):
-				logger.Skip("Permissions: directory does not exist: %s", dir)
-				outcome.documentedSkip = true
-			default:
-				logger.Warning("Permissions: failed to stat %s (skipping): %v", dir, err)
-				outcome.skipped = append(outcome.skipped, dir+" could not be read")
-			}
-			continue
-		}
-		if !info.IsDir() {
-			logger.Skip("Permissions: path is not a directory, skipping: %s", dir)
-			outcome.documentedSkip = true
-			continue
-		}
-
-		if root != dir {
-			logger.Debug("Permissions: %s resolves to %s; detecting and walking the resolved directory", dir, root)
-		}
-
-		fsInfo, err := fsDetector.DetectFilesystem(ctx, root)
-		if err != nil {
-			if errors.Is(err, safefs.ErrTimeout) {
-				logger.Warning("Permissions: filesystem detection on %s timed out after %s; skipping chown/chmod (dead/stale mount?)", dir, timeout)
-			} else {
-				logger.Warning("Permissions: failed to detect filesystem for %s; skipping chown/chmod: %v", dir, err)
-			}
-			outcome.skipped = append(outcome.skipped, "the filesystem of "+dir+" could not be detected")
-			continue
-		}
-		if fsInfo.Type.ShouldAutoExclude() || !fsInfo.SupportsOwnership {
-			logger.Info("Permissions: skipping chown/chmod for %s (filesystem %s does not support Unix ownership)", dir, fsInfo.Type)
-			outcome.documentedSkip = true
-			continue
-		}
-
-		// A dry run walks nothing, and its line keeps naming the configured path.
-		walkRoot := root
-		if dryRun {
-			walkRoot = dir
-		}
-		logger.Debug("Applying permissions on path: %s (uid=%d,gid=%d)", walkRoot, uid, gid)
-		failed, err := applyDirOwnershipRecursive(ctx, walkRoot, uid, gid, timeout, dryRun, logger)
-		switch {
-		case err != nil:
-			logger.Warning("Failed to apply permissions on %s: %v", dir, err)
-			outcome.skipped = append(outcome.skipped, dir+" could not be changed")
-		case failed > 0:
-			logger.Warning("Failed to apply permissions on %s: %d entries could not be changed", dir, failed)
-			outcome.skipped = append(outcome.skipped, dir+" could not be changed")
-		}
+		applyPermissionsOnDir(ctx, logger, fsDetector, entry.name, dir, uid, gid, timeout, dryRun, &outcome)
 	}
 	return outcome
+}
+
+// applyPermissionsOnDir runs the pass on one configured directory. The directory is
+// resolved from held descriptors (resolveHeldDir) and everything after that, detection
+// and the walk, goes through the held directory itself, so what happens to the names
+// above it afterwards cannot redirect a chown or chmod. A path that goes through a
+// symlink on a network or FUSE filesystem and ends outside that filesystem is a link its
+// writers can plant: it is refused. A symlink in a local directory is the operator's own
+// and is followed.
+func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetector *storage.FilesystemDetector, name, dir string, uid, gid int, timeout time.Duration, dryRun bool, outcome *backupPermissionsOutcome) {
+	// The configured root alone is resolved; symlinks inside it stay unfollowed.
+	// A failure to resolve it is a failure to read it.
+	held, err := safefs.Run(ctx, "resolve", dir, timeout, func() (*heldDir, error) {
+		return resolveHeldDir(dir)
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, safefs.ErrTimeout):
+			logger.Warning("Permissions: stat of %s timed out after %s; skipping (dead/stale mount?)", dir, timeout)
+			outcome.skipped = append(outcome.skipped, dir+" could not be read")
+		case os.IsNotExist(err):
+			logger.Skip("Permissions: directory does not exist: %s", dir)
+			outcome.documentedSkip = true
+		case errors.Is(err, errNotADirectory):
+			logger.Skip("Permissions: path is not a directory, skipping: %s", dir)
+			outcome.documentedSkip = true
+		default:
+			logger.Warning("Permissions: failed to stat %s (skipping): %v", dir, err)
+			outcome.skipped = append(outcome.skipped, dir+" could not be read")
+		}
+		return
+	}
+	defer held.close()
+
+	if held.leavesShare {
+		logger.Debug("Permissions: %s goes through a symlink on a shared filesystem and resolves to %s, on another device than the directory that holds the link", dir, held.real)
+		logger.Info("  %s: symlink to %s, outside the share", name, held.real)
+		logger.Warning("%s %s permissions: not applied", theme.SymbolWarning, name)
+		outcome.skipped = append(outcome.skipped, name+" is outside the share")
+		return
+	}
+	if held.real != dir {
+		logger.Debug("Permissions: %s resolves to %s; detecting and walking the resolved directory", dir, held.real)
+	}
+
+	heldPath := procFdPath(held.fd)
+	fsInfo, err := fsDetector.DetectFilesystem(ctx, heldPath)
+	if err != nil {
+		cause := strings.ReplaceAll(err.Error(), heldPath, dir)
+		if errors.Is(err, safefs.ErrTimeout) {
+			logger.Warning("Permissions: filesystem detection on %s timed out after %s; skipping chown/chmod (dead/stale mount?)", dir, timeout)
+		} else {
+			logger.Warning("Permissions: failed to detect filesystem for %s; skipping chown/chmod: %s", dir, cause)
+		}
+		outcome.skipped = append(outcome.skipped, "the filesystem of "+dir+" could not be detected")
+		return
+	}
+	if fsInfo.Type.ShouldAutoExclude() || !fsInfo.SupportsOwnership {
+		logger.Info("Permissions: skipping chown/chmod for %s (filesystem %s does not support Unix ownership)", dir, fsInfo.Type)
+		outcome.documentedSkip = true
+		return
+	}
+
+	// A dry run walks nothing, and its line keeps naming the configured path.
+	display := held.real
+	var root *os.Root
+	if dryRun {
+		display = dir
+	} else {
+		root, err = safefs.Run(ctx, "openroot", dir, timeout, func() (*os.Root, error) { return os.OpenRoot(heldPath) })
+		if err != nil {
+			logger.Warning("Failed to apply permissions on %s: %v", dir, err)
+			outcome.skipped = append(outcome.skipped, dir+" could not be changed")
+			return
+		}
+		defer func() { _ = root.Close() }()
+	}
+	logger.Debug("Applying permissions on path: %s (uid=%d,gid=%d)", display, uid, gid)
+	failed, err := applyDirOwnershipRecursive(ctx, root, display, uid, gid, timeout, dryRun, logger)
+	switch {
+	case err != nil:
+		logger.Warning("Failed to apply permissions on %s: %v", dir, err)
+		outcome.skipped = append(outcome.skipped, dir+" could not be changed")
+	case failed > 0:
+		logger.Warning("Failed to apply permissions on %s: %d entries could not be changed", dir, failed)
+		outcome.skipped = append(outcome.skipped, dir+" could not be changed")
+	}
 }
 
 func resolveUserGroupIDs(userName, groupName string) (int, int, error) {
@@ -203,26 +225,33 @@ func resolveUserGroupIDs(userName, groupName string) (int, int, error) {
 // left. Every other file keeps its mode. This matches the intent of the Bash
 // version but avoids touching unrelated system paths.
 //
-// The walk uses safefs.WalkBounded so the directory reads themselves are bounded
+// The walk goes through an *os.Root on the directory (safefs.WalkRootBounded), and each
+// chown and chmod is done through that root on a root-relative name, so an entry swapped
+// for a symlink during the walk cannot move a root chown or chmod outside the tree.
+// The directory reads themselves are bounded
 // by FS_IO_TIMEOUT (filepath.WalkDir's internal readdir/lstat would otherwise
 // block forever in an uninterruptible syscall on a dead/stale mount). In dry-run
 // it mutates nothing, matching the read-only dry-run security preflight.
 //
 // An entry whose chown or chmod failed does not stop the walk; failed is the count of
 // such entries. err is the error that stopped the walk itself (a cancelled context).
-func applyDirOwnershipRecursive(ctx context.Context, root string, uid, gid int, timeout time.Duration, dryRun bool, logger *logging.Logger) (failed int, err error) {
+// rootChmod is the chmod of a walked entry, through the walk's root. A seam so a test can
+// make one entry fail: an unprivileged owner can chmod anything it owns.
+var rootChmod = func(root *os.Root, rel string, mode os.FileMode) error { return root.Chmod(rel, mode) }
+
+func applyDirOwnershipRecursive(ctx context.Context, root *os.Root, display string, uid, gid int, timeout time.Duration, dryRun bool, logger *logging.Logger) (failed int, err error) {
 	if dryRun {
-		logger.Info("DRY RUN: would recursively set ownership %d:%d, 0750 directory perms and 0640 backup file perms on %s", uid, gid, root)
+		logger.Info("DRY RUN: would recursively set ownership %d:%d, 0750 directory perms and 0640 backup file perms on %s", uid, gid, display)
 		return 0, nil
 	}
 
-	logger.Debug("Walking directory tree for permissions: %s (uid=%d,gid=%d)", root, uid, gid)
+	logger.Debug("Walking directory tree for permissions: %s (uid=%d,gid=%d)", display, uid, gid)
 
 	var failures walkFailures
-	err = safefs.WalkBounded(ctx, root, timeout, func(path string, d fs.DirEntry, walkErr error) error {
-		return applyOwnershipWalkEntry(ctx, path, d, walkErr, uid, gid, timeout, logger, &failures)
+	err = safefs.WalkRootBounded(ctx, root, display, timeout, func(rel string, d fs.DirEntry, walkErr error) error {
+		return applyOwnershipWalkEntry(ctx, root, display, rel, d, walkErr, uid, gid, timeout, logger, &failures)
 	})
-	logger.Debug("Permission walk on %s finished: %d entries could not be changed, walk error: %v", root, failures.count, err)
+	logger.Debug("Permission walk on %s finished: %d entries could not be changed, walk error: %v", display, failures.count, err)
 	return failures.count, err
 }
 
@@ -249,7 +278,8 @@ func (f *walkFailures) add(path string) {
 // old ownership. One unreadable/stale subtree must not block fixing the rest of
 // the backup tree, but it was not changed either, so it is counted in failed like an
 // entry whose chown or chmod failed. Each entry is counted once.
-func applyOwnershipWalkEntry(ctx context.Context, path string, d fs.DirEntry, walkErr error, uid, gid int, timeout time.Duration, logger *logging.Logger, failed *walkFailures) error {
+func applyOwnershipWalkEntry(ctx context.Context, root *os.Root, display, rel string, d fs.DirEntry, walkErr error, uid, gid int, timeout time.Duration, logger *logging.Logger, failed *walkFailures) error {
+	path := filepath.Join(display, rel)
 	if walkErr != nil {
 		logger.Debug("permission walk: skipping %s, its subtree is not changed: %v", path, walkErr)
 		failed.add(path)
@@ -265,7 +295,9 @@ func applyOwnershipWalkEntry(ctx context.Context, path string, d fs.DirEntry, wa
 	// Lchown (not Chown): bounded, and never follows a symlink to chown a target
 	// outside the backup tree (the walk itself never descends symlinks). For
 	// regular files and directories it is identical to chown.
-	if err := safefs.Lchown(ctx, path, uid, gid, timeout); err != nil {
+	if _, err := safefs.Run(ctx, "lchown", path, timeout, func() (struct{}, error) {
+		return struct{}{}, root.Lchown(rel, uid, gid)
+	}); err != nil {
 		// Do not stop on chown errors (including timeouts); log at debug level and count.
 		logger.Debug("chown failed on %s: %v", path, err)
 		entryFailed = true
@@ -280,7 +312,9 @@ func applyOwnershipWalkEntry(ctx context.Context, path string, d fs.DirEntry, wa
 		// <=0700 would silently remove backup-group access; <=0600 would make the
 		// directory non-traversable. Routing the chmod through safefs.Lchmod (variable
 		// mode) both bounds the call and structurally avoids the G302 finding.
-		if err := safefs.Lchmod(ctx, path, 0o750, timeout); err != nil {
+		if _, err := safefs.Run(ctx, "chmod", path, timeout, func() (struct{}, error) {
+			return struct{}{}, rootChmod(root, rel, 0o750)
+		}); err != nil {
 			logger.Debug("chmod failed on %s: %v", path, err)
 			entryFailed = true
 		}
@@ -292,7 +326,9 @@ func applyOwnershipWalkEntry(ctx context.Context, path string, d fs.DirEntry, wa
 	// mode. d.Type() carries no type bits only for a regular file, so a symlink
 	// is never chmod-ed here.
 	if d != nil && d.Type().IsRegular() && storage.IsBackupSetFile(d.Name()) {
-		if err := safefs.Lchmod(ctx, path, backup.SharedArtifactFilePerm, timeout); err != nil {
+		if _, err := safefs.Run(ctx, "chmod", path, timeout, func() (struct{}, error) {
+			return struct{}{}, rootChmod(root, rel, backup.SharedArtifactFilePerm)
+		}); err != nil {
 			logger.Debug("chmod failed on %s: %v", path, err)
 			entryFailed = true
 		}

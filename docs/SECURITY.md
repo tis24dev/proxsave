@@ -339,8 +339,9 @@ preflight never checks the files inside these directories, so neither mode raise
 warning or an `AUTO_FIX_PERMISSIONS` change. Cloud copies are outside all of this: their mode is whatever the rclone backend
 gives them.
 
-Ownership is applied with `lchown`, so a symlink is never followed out of the backup tree,
-and no failure aborts the run. Only the per-path failures warn (an empty or unresolvable
+Ownership is applied with `lchown`, so a symlink is never followed out of the backup tree.
+A configured directory that a symlink on a network share leads out of that share is skipped with a warning.
+No failure aborts the run. Only the per-path failures warn (an empty or unresolvable
 `BACKUP_USER`/`BACKUP_GROUP`, a failed stat or filesystem probe). A chown or chmod that
 fails on an individual entry, and a subtree skipped after a walk error or a per-directory
 timeout, are logged at **debug** level only, so a partially converted tree looks like a

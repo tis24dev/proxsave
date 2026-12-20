@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/tis24dev/proxsave/internal/config"
@@ -22,6 +23,30 @@ import (
 // logic now lives in applyOwnershipWalkEntry, which skips a traversal error instead of
 // aborting. Written after that change.
 
+// openTestRoot opens dir as the root the walk now goes through.
+func openTestRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	return r
+}
+
+// failChmodOf makes the walk's chmod of the entry named path fail with EACCES.
+func failChmodOf(t *testing.T, path string) {
+	t.Helper()
+	prev := rootChmod
+	t.Cleanup(func() { rootChmod = prev })
+	rootChmod = func(root *os.Root, rel string, mode os.FileMode) error {
+		if filepath.Base(rel) == filepath.Base(path) {
+			return &os.PathError{Op: "chmod", Path: rel, Err: syscall.EACCES}
+		}
+		return prev(root, rel, mode)
+	}
+}
+
 func permWalkTestLogger() *logging.Logger {
 	l := logging.New(types.LogLevelDebug, false)
 	l.SetOutput(io.Discard)
@@ -33,7 +58,7 @@ func TestApplyOwnershipWalkEntry_TraversalErrorIsSkippedNotAborted(t *testing.T)
 	// must return nil so the walk continues to the rest of the tree, and the subtree
 	// it could not read is counted as an entry that could not be changed.
 	var failed walkFailures
-	if err := applyOwnershipWalkEntry(context.Background(), "/some/unreadable/subdir", nil, errors.New("permission denied"), 0, 0, 0, permWalkTestLogger(), &failed); err != nil {
+	if err := applyOwnershipWalkEntry(context.Background(), nil, "/some/unreadable", "subdir", nil, errors.New("permission denied"), 0, 0, 0, permWalkTestLogger(), &failed); err != nil {
 		t.Fatalf("a traversal error must be skipped (return nil) so the walk continues, got %v", err)
 	}
 	if failed.count != 1 {
@@ -70,8 +95,12 @@ func TestApplyBackupPermissions_UnreadableSubdirIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
+	// The chmod now goes through the walk's root, which an owner can always do (the old
+	// path opened the directory first and failed on mode 0000): make that chmod fail so
+	// the directory stays unreadable.
+	failChmodOf(t, sub)
 
-	failed, err := applyDirOwnershipRecursive(context.Background(), dir, os.Getuid(), os.Getgid(), 0, false, permWalkTestLogger())
+	failed, err := applyDirOwnershipRecursive(context.Background(), openTestRoot(t, dir), dir, os.Getuid(), os.Getgid(), 0, false, permWalkTestLogger())
 	if err != nil || failed != 1 {
 		t.Fatalf("failed = %d, err = %v, want the unreadable subdirectory counted once and no walk error", failed, err)
 	}
@@ -90,7 +119,7 @@ func TestApplyOwnershipWalkEntry_NormalEntryReturnsNil(t *testing.T) {
 
 	// chown to our own uid/gid is a harmless no-op; the entry must process cleanly.
 	var failed walkFailures
-	if err := applyOwnershipWalkEntry(context.Background(), file, entries[0], nil, os.Getuid(), os.Getgid(), 0, permWalkTestLogger(), &failed); err != nil {
+	if err := applyOwnershipWalkEntry(context.Background(), openTestRoot(t, dir), dir, "file", entries[0], nil, os.Getuid(), os.Getgid(), 0, permWalkTestLogger(), &failed); err != nil {
 		t.Fatalf("a normal entry must return nil, got %v", err)
 	}
 	if failed.count != 0 {
@@ -109,7 +138,7 @@ func TestApplyBackupPermissions_FailedEntriesAreReported(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	failed, err := applyDirOwnershipRecursive(context.Background(), dir, 0, 0, 0, false, permWalkTestLogger())
+	failed, err := applyDirOwnershipRecursive(context.Background(), openTestRoot(t, dir), dir, 0, 0, 0, false, permWalkTestLogger())
 	if err != nil || failed != 2 {
 		t.Fatalf("failed = %d, err = %v, want both entries (the directory and its file) counted and no walk error", failed, err)
 	}
