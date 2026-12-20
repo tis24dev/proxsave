@@ -73,7 +73,7 @@ func selectBackupCandidateScanned(ctx context.Context, ui BackupSelectionUI, cfg
 			if report != nil {
 				report(fmt.Sprintf("Listing local path: %s", option.Path))
 			}
-			found, err := discoverBackupCandidates(logger, option.Path)
+			found, err := discoverBackupCandidatesWithin(logger, option.Path, fsIoTimeoutFromConfig(cfg))
 			if err != nil {
 				return err
 			}

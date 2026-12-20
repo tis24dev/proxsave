@@ -9,6 +9,7 @@ import (
 
 	"github.com/tis24dev/proxsave/internal/backup"
 	"github.com/tis24dev/proxsave/internal/logging"
+	"github.com/tis24dev/proxsave/internal/safefs"
 )
 
 type stagedIntegrityExpectation struct {
@@ -38,7 +39,7 @@ func resolveStagedIntegrityExpectation(staged stagedFiles, manifest *backup.Mani
 	)
 
 	if strings.TrimSpace(staged.ChecksumPath) != "" {
-		data, err := restoreFS.ReadFile(staged.ChecksumPath)
+		data, err := readStagedChecksum(staged.ChecksumPath)
 		if err != nil {
 			return nil, fmt.Errorf("read checksum file: %w", err)
 		}
@@ -72,7 +73,7 @@ func resolveCandidateIntegrityExpectation(staged stagedFiles, cand *backupCandid
 		expectation.Source = cmp.Or(expectation.Source, "candidate")
 
 		if strings.TrimSpace(staged.ChecksumPath) != "" {
-			data, err := restoreFS.ReadFile(staged.ChecksumPath)
+			data, err := readStagedChecksum(staged.ChecksumPath)
 			if err != nil {
 				return nil, fmt.Errorf("read checksum file: %w", err)
 			}
@@ -117,4 +118,14 @@ func verifyStagedArchiveIntegrity(ctx context.Context, logger *logging.Logger, s
 		return "", fmt.Errorf("staged archive checksum mismatch")
 	}
 	return expectation.Checksum, nil
+}
+
+// readStagedChecksum reads a staged checksum file, at most checksumFileReadLimit bytes.
+func readStagedChecksum(path string) ([]byte, error) {
+	f, err := restoreFS.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return safefs.ReadAllCapped(f, checksumFileReadLimit)
 }

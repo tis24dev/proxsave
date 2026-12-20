@@ -418,7 +418,13 @@ func discoverRcloneBackups(ctx context.Context, cfg *config.Config, remotePath s
 
 // discoverBackupCandidates scans a local or mounted directory for backup
 // candidates (bundle or raw triplet: archive + metadata + checksum).
-func discoverBackupCandidates(logger *logging.Logger, root string) (candidates []*backupCandidate, err error) {
+func discoverBackupCandidates(logger *logging.Logger, root string) ([]*backupCandidate, error) {
+	return discoverBackupCandidatesWithin(logger, root, 0)
+}
+
+// discoverBackupCandidatesWithin is discoverBackupCandidates with the opens of the listed
+// bundles bounded by timeout (FS_IO_TIMEOUT).
+func discoverBackupCandidatesWithin(logger *logging.Logger, root string, timeout time.Duration) (candidates []*backupCandidate, err error) {
 	done := logging.DebugStart(logger, "discover backup candidates", "root=%s", root)
 	defer func() { done(err) }()
 	entries, err := restoreFS.ReadDir(root)
@@ -453,7 +459,7 @@ func discoverBackupCandidates(logger *logging.Logger, root string) (candidates [
 		case strings.HasSuffix(name, ".bundle.tar"):
 			bundleSeen++
 			logging.DebugStep(logger, "discover backup candidates", "inspect bundle manifest: %s", name)
-			manifest, err := inspectBundleManifest(fullPath)
+			manifest, err := inspectBundleManifestWithin(fullPath, timeout)
 			if err != nil {
 				bundleManifestErrors++
 				logWarning(logger, "Skipping bundle %s: %v", name, err)

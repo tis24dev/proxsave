@@ -170,8 +170,22 @@ func readBundleManifestEntry(tr *tar.Reader, hdr *tar.Header) ([]byte, error) {
 	return safefs.ReadAllCapped(tr, backup.MaxManifestBytes)
 }
 
-func inspectBundleManifest(bundlePath string) (manifest *backup.Manifest, err error) {
-	file, err := restoreFS.Open(bundlePath)
+// openRestoreRegular opens a file of a backup folder (a share another host can write to)
+// for reading: regular files only, never followed, never a blocking open, and bounded by
+// timeout (FS_IO_TIMEOUT; 0 is unbounded).
+func openRestoreRegular(path string, timeout time.Duration) (*os.File, error) {
+	open := restoreFS.OpenFile
+	return safefs.Run(context.Background(), "open backup file", path, timeout, func() (*os.File, error) {
+		return safefs.OpenRegularVia(open, path, os.O_RDONLY, 0)
+	})
+}
+
+func inspectBundleManifest(bundlePath string) (*backup.Manifest, error) {
+	return inspectBundleManifestWithin(bundlePath, 0)
+}
+
+func inspectBundleManifestWithin(bundlePath string, timeout time.Duration) (manifest *backup.Manifest, err error) {
+	file, err := openRestoreRegular(bundlePath, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("open bundle: %w", err)
 	}
@@ -591,9 +605,13 @@ func sanitizeBundleEntryName(name string) (string, error) {
 }
 
 func extractBundleToWorkdirWithLogger(bundlePath, workDir string, logger *logging.Logger) (staged stagedFiles, err error) {
+	return extractBundleToWorkdirWithinTimeout(bundlePath, workDir, logger, 0)
+}
+
+func extractBundleToWorkdirWithinTimeout(bundlePath, workDir string, logger *logging.Logger, timeout time.Duration) (staged stagedFiles, err error) {
 	done := logging.DebugStart(logger, "extract bundle", "bundle=%s workdir=%s", bundlePath, workDir)
 	defer func() { done(err) }()
-	file, err := restoreFS.Open(bundlePath)
+	file, err := openRestoreRegular(bundlePath, timeout)
 	if err != nil {
 		return stagedFiles{}, fmt.Errorf("open bundle: %w", err)
 	}
@@ -626,6 +644,9 @@ func extractBundleToWorkdirWithLogger(bundlePath, workDir string, logger *loggin
 		}
 		if isBundleManifestName(hdr.Name) && hdr.Size > backup.MaxManifestBytes {
 			return stagedFiles{}, fmt.Errorf("manifest entry %q: %w (%d bytes)", hdr.Name, safefs.ErrTooLarge, backup.MaxManifestBytes)
+		}
+		if strings.HasSuffix(hdr.Name, ".sha256") && hdr.Size > checksumFileReadLimit {
+			return stagedFiles{}, fmt.Errorf("checksum entry %q: %w (%d bytes)", hdr.Name, safefs.ErrTooLarge, checksumFileReadLimit)
 		}
 		declared += hdr.Size
 		if bundleSize >= 0 && declared > bundleSize {
@@ -771,6 +792,10 @@ func copyRawArtifactsToWorkdirWithLogger(ctx context.Context, cand *backupCandid
 			if err := rcloneCopyTo(ctx, cand.RawChecksumPath, checksumDest, false); err != nil {
 				logWarning(logger, "Failed to download checksum %s: %v", cand.RawChecksumPath, err)
 				checksumDest = ""
+			} else if info, statErr := restoreFS.Stat(checksumDest); statErr == nil && info.Size() > checksumFileReadLimit {
+				_ = restoreFS.Remove(checksumDest)
+				logWarning(logger, "Failed to download checksum %s: %v", cand.RawChecksumPath, fmt.Errorf("%w (%d bytes)", safefs.ErrTooLarge, checksumFileReadLimit))
+				checksumDest = ""
 			}
 		}
 	} else {
@@ -787,7 +812,13 @@ func copyRawArtifactsToWorkdirWithLogger(ctx context.Context, cand *backupCandid
 		}
 		if cand.RawChecksumPath != "" && checksumDest != "" {
 			logging.DebugStep(logger, "stage raw artifacts", "copy checksum to %s", checksumDest)
-			if err := copyFileBounded(ctx, restoreFS, cand.RawChecksumPath, checksumDest, timeout); err != nil {
+			var err error
+			if info, statErr := restoreFS.Stat(cand.RawChecksumPath); statErr == nil && info.Size() > checksumFileReadLimit {
+				err = fmt.Errorf("%w (%d bytes)", safefs.ErrTooLarge, checksumFileReadLimit)
+			} else {
+				err = copyFileBounded(ctx, restoreFS, cand.RawChecksumPath, checksumDest, timeout)
+			}
+			if err != nil {
 				logWarning(logger, "Failed to copy checksum %s: %v", cand.RawChecksumPath, err)
 				checksumDest = ""
 			}

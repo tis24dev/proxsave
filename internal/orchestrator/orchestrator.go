@@ -1388,7 +1388,8 @@ func copyFileWithPerm(fs FS, src, dest string, perm os.FileMode) (err error) {
 	if fs == nil {
 		fs = osFS{}
 	}
-	in, err := fs.Open(src)
+	// The source can be a file of a share: regular files only, never a blocking open.
+	in, err := safefs.OpenRegularVia(fs.OpenFile, src, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -1441,7 +1442,7 @@ func copyFileBounded(ctx context.Context, fs FS, src, dest string, timeout time.
 	}
 
 	in, err := safefs.Run(ctx, "copy source open", src, timeout, func() (*os.File, error) {
-		return fs.Open(src)
+		return safefs.OpenRegularVia(fs.OpenFile, src, os.O_RDONLY, 0)
 	})
 	if err != nil {
 		return err
