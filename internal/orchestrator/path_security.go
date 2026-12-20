@@ -219,7 +219,7 @@ func resolvePathWithinPreparedRootFS(fsys FS, lexicalRoot, canonicalRoot, candid
 // A symlink is expanded where it stands, so a ".." after it applies to the
 // directory it points to, as the kernel does. Popping above canonicalRoot is a
 // security error (a root of "/" has nothing above it, and the kernel keeps ".."
-// there), and so is a ".." after a component that does not exist. visit, when set,
+// there). A ".." after a component that does not exist pops that component. visit, when set,
 // sees every physical location before it is looked at, links being expanded included.
 func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, parts []string, allowMissingTail bool, hopsRemaining int, candidateAbs string, visit func(next string) error) (string, error) {
 	fsys = pathSecurityFS(fsys)
@@ -227,6 +227,7 @@ func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, par
 	current := start
 	queue := append([]string(nil), parts...)
 	missing := false
+	existing := current
 	for len(queue) > 0 {
 		part := queue[0]
 		queue = queue[1:]
@@ -235,7 +236,13 @@ func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, par
 			continue
 		case "..":
 			if missing {
-				return "", newPathSecurityError("'..' after a missing path component: %s", candidateAbs)
+				// Pops a component that does not exist; back at the last existing
+				// directory the walk looks at the filesystem again.
+				current = filepath.Dir(current)
+				if current == existing {
+					missing = false
+				}
+				continue
 			}
 			if current == canonicalRoot {
 				if canonicalRoot == string(os.PathSeparator) {
@@ -265,6 +272,7 @@ func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, par
 		if err != nil {
 			if allowMissingTail && os.IsNotExist(err) {
 				missing = true
+				existing = current
 				current = next
 				continue
 			}

@@ -88,26 +88,49 @@ func TestResolvePathWithinRootFS_ChainThroughSymlinksNeverLeavesTheRoot(t *testi
 	}
 }
 
-func TestResolve_DotDotAfterAMissingComponentIsRefused(t *testing.T) {
+// Decision 11: no symlink is refused for the form of its target. A ".." after a
+// component that does not exist yet pops that component, as it always did.
+func TestResolve_DotDotAfterAMissingComponentPopsIt(t *testing.T) {
 	root := rpRoot(t)
-	d := filepath.Join(root, "a")
-	if err := os.MkdirAll(d, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := resolvePathRelativeToBaseWithinRootFS(osFS{}, root, d, "missing/../x"); !isPathSecurityError(err) {
-		t.Fatalf("err=%v; want a security error", err)
-	}
-	// A real directory before ".." is fine and ends inside the root.
+	canonicalRoot, _ := filepath.EvalSymlinks(root)
+	d := filepath.Join(canonicalRoot, "a")
 	if err := os.MkdirAll(filepath.Join(d, "real"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := resolvePathRelativeToBaseWithinRootFS(osFS{}, root, d, "real/../x")
-	if err != nil {
-		t.Fatalf("real/../x: %v", err)
+	for target, want := range map[string]string{
+		"missing/../x":         filepath.Join(d, "x"),
+		"missing/deeper/../..": d,
+		"missing/../../x":      filepath.Join(canonicalRoot, "x"),
+		"real/../x":            filepath.Join(d, "x"),
+		"real/missing/../y":    filepath.Join(d, "real", "y"),
+	} {
+		got, err := resolvePathRelativeToBaseWithinRootFS(osFS{}, root, d, target)
+		if err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+		if got != want {
+			t.Fatalf("%s resolved to %s; want %s", target, got, want)
+		}
 	}
-	canonicalRoot, _ := filepath.EvalSymlinks(root)
-	if want := filepath.Join(canonicalRoot, "a", "x"); got != want {
-		t.Fatalf("resolved to %s; want %s", got, want)
+	// Popping out of the root is still an error, whatever is missing.
+	for _, target := range []string{"missing/../../../x", "../../x"} {
+		if _, err := resolvePathRelativeToBaseWithinRootFS(osFS{}, root, d, target); !isPathSecurityError(err) {
+			t.Fatalf("%s: err=%v; want a security error", target, err)
+		}
+	}
+}
+
+func TestExtract_SymlinkWithDotDotAfterAMissingComponentIsRestored(t *testing.T) {
+	fs := rpUseChrootFS(t)
+	archive := rpWriteTarInto(t, fs, []rpEntry{
+		rpSym("./etc/systemd/system/app.service", "/opt/app/current/../units/app.service"),
+	})
+	logger, _ := rpLogger()
+	if err := extractPlainArchive(context.Background(), archive, "/", logger, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Readlink("/etc/systemd/system/app.service"); err != nil {
+		t.Fatalf("the link was refused: %v", err)
 	}
 }
 
@@ -173,10 +196,10 @@ func TestExtractStaged_LinkChainCannotClimbOutOfTheStage(t *testing.T) {
 			t.Fatalf("honest link %s was not restored: %v", name, lerr)
 		}
 	}
-	for _, name := range []string{"l4", "l5", "l6"} {
-		if rpExists(filepath.Join(fw, name)) {
-			t.Fatalf("link %s points outside the stage and must not exist", name)
-		}
+	// l4 is the first link that leaves the stage. l5 and l6 name it, and judged on
+	// what exists l4 is missing: they stay inside, and are revalidated at the end.
+	if rpExists(filepath.Join(fw, "l4")) {
+		t.Fatal("link l4 points outside the stage and must not exist")
 	}
 }
 
@@ -222,9 +245,7 @@ func TestExtractExportOnly_LinkChainCannotClimbOutOfTheExportRoot(t *testing.T) 
 	if !rpExists(filepath.Join(dir, "l2")) {
 		t.Fatal("l2 stays inside the export root and must be restored")
 	}
-	for _, name := range []string{"l3", "l4", "l5"} {
-		if rpExists(filepath.Join(dir, name)) {
-			t.Fatalf("link %s points outside the export root and must not exist", name)
-		}
+	if rpExists(filepath.Join(dir, "l3")) {
+		t.Fatal("link l3 points outside the export root and must not exist")
 	}
 }
