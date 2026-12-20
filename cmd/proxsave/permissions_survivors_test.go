@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -167,9 +168,14 @@ func TestWalkChownIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	park := make(chan struct{})
+	var workers parkedWorkers
 	prev := rootLchown
-	t.Cleanup(func() { close(park); rootLchown = prev })
+	// Release the abandoned workers and wait for them before restoring the seam, so their
+	// read of the seam happens before the restore.
+	t.Cleanup(func() { workers.release(t, park); rootLchown = prev })
 	rootLchown = func(*os.Root, string, int, int) error {
+		workers.enter()
+		defer workers.leave()
 		<-park
 		return nil
 	}
@@ -197,11 +203,14 @@ func TestWalkChownIsBounded(t *testing.T) {
 func TestWalkDirectoryReadIsBounded(t *testing.T) {
 	dir := t.TempDir()
 	park := make(chan struct{})
-	t.Cleanup(safefs.SetRootReadDirForTest(func(*os.Root, string) ([]fs.DirEntry, error) {
+	var workers parkedWorkers
+	restore := safefs.SetRootReadDirForTest(func(*os.Root, string) ([]fs.DirEntry, error) {
+		workers.enter()
+		defer workers.leave()
 		<-park
 		return nil, nil
-	}))
-	t.Cleanup(func() { close(park) })
+	})
+	t.Cleanup(func() { workers.release(t, park); restore() })
 	done := make(chan int, 1)
 	go func() {
 		f, _ := applyDirOwnershipRecursive(context.Background(), openTestRoot(t, dir), dir, os.Getuid(), os.Getgid(), time.Second, false, permWalkTestLogger())
@@ -251,5 +260,23 @@ func TestPermissionsDetectTheFilesystemOfTheResolvedDirectory(t *testing.T) {
 	applyBackupPermissionsOutcome(context.Background(), cfg, logger, false)
 	if fi, err := os.Stat(filepath.Join(moved, name)); err != nil || fi.Mode().Perm() != 0o640 {
 		t.Errorf("mode %v (%v), want 0640: the held directory was not the one detected", fi.Mode().Perm(), err)
+	}
+}
+
+// parkedWorkers counts the workers a hanging seam holds, so a test can release them and see
+// them finish before it restores the seam they read.
+type parkedWorkers struct{ entered, left atomic.Int32 }
+
+func (p *parkedWorkers) enter() { p.entered.Add(1) }
+func (p *parkedWorkers) leave() { p.left.Add(1) }
+
+func (p *parkedWorkers) release(t *testing.T, park chan struct{}) {
+	close(park)
+	deadline := time.Now().Add(2 * time.Second)
+	for p.left.Load() != p.entered.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if p.left.Load() != p.entered.Load() {
+		t.Error("timed out waiting for the abandoned workers")
 	}
 }

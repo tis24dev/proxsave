@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,7 +46,7 @@ func walkRootBounded(ctx context.Context, root *os.Root, display, rel string, d 
 	}
 
 	entries, err := Run(ctx, "readdir", path.Join(display, rel), timeout, func() ([]fs.DirEntry, error) {
-		return rootReadDir(root, rel)
+		return (*rootReadDir.Load())(root, rel)
 	})
 	if err != nil {
 		if cbErr := fn(rel, d, err); cbErr != nil && cbErr != fs.SkipDir {
@@ -87,13 +88,17 @@ func readRootDir(root *os.Root, rel string) ([]fs.DirEntry, error) {
 	return entries, nil
 }
 
-// rootReadDir is readRootDir; a seam so a test can make a directory read hang like a dead mount.
-var rootReadDir = readRootDir
+// rootReadDir is readRootDir; a seam so a test can make a directory read hang like a dead
+// mount. Atomic, because an abandoned worker may read it after the test restored it.
+var rootReadDir atomic.Pointer[func(*os.Root, string) ([]fs.DirEntry, error)]
+
+func init() { rootReadDir.Store(&readRootDirFn) }
+
+var readRootDirFn = readRootDir
 
 // SetRootReadDirForTest replaces the directory read of WalkRootBounded and returns the restore
-// func. Test-only, not safe for concurrent use.
+// func. Test-only.
 func SetRootReadDirForTest(fn func(root *os.Root, rel string) ([]fs.DirEntry, error)) (restore func()) {
-	prev := rootReadDir
-	rootReadDir = fn
-	return func() { rootReadDir = prev }
+	prev := rootReadDir.Swap(&fn)
+	return func() { rootReadDir.Store(prev) }
 }
