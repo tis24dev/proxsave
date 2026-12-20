@@ -464,7 +464,8 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 		s.logger.Debug("Secondary storage: unable to mirror timestamps on %s: %v", tempName, timesErr)
 	}
 	// An abandoned worker may still use the descriptor (and /proc/self/fd/<n>): it is not
-	// closed here, the finalizer closes it once the worker is done.
+	// closed here. ChtimesHeld keeps it reachable until its syscall returns, and the
+	// finalizer closes it after that.
 	abandoned := safefs.IsAbandoned(modeErr) || safefs.IsAbandoned(timesErr)
 	if !abandoned {
 		_, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {

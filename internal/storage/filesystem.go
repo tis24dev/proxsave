@@ -612,8 +612,8 @@ func (d *FilesystemDetector) SetPermissionsAt(ctx context.Context, dir *os.File,
 		failed.Mode = chmodErr
 	}
 	// A worker that was abandoned may still run against /proc/self/fd/<n>: closing now
-	// would free that number for another open. Its closure keeps f reachable instead, and
-	// the finalizer closes it after the worker is done.
+	// would free that number for another open. f is left open: ChownHeld and ChmodHeld keep
+	// it reachable until their syscall returns, and its finalizer closes it after that.
 	if !safefs.IsAbandoned(chownErr) && !safefs.IsAbandoned(chmodErr) {
 		_, _ = safefs.Run(ctx, "setperm-close", path, d.ioTimeout, func() (struct{}, error) {
 			return struct{}{}, f.Close()

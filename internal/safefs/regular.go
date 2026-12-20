@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 )
 
@@ -77,6 +78,7 @@ func OpenRegularAt(dir *os.File, name, path string, flag int, perm os.FileMode) 
 		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
 	}
 	fd, err := syscall.Openat(int(dir.Fd()), name, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
+	runtime.KeepAlive(dir) // dir's number is only good while dir is reachable
 	if err != nil {
 		err = refusalCause(&os.PathError{Op: "open", Path: path, Err: err}, path, filepath.Join(dir.Name(), name))
 		return nil, err

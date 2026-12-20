@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -158,6 +159,7 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 
 	heldPath := safefs.ProcFdPath(uintptr(held.Fd()))
 	fsInfo, err := fsDetector.DetectFilesystem(ctx, heldPath)
+	runtime.KeepAlive(held) // heldPath holds a bare number: held stays open until the detection is done
 	if err != nil {
 		cause := strings.ReplaceAll(err.Error(), heldPath, dir)
 		if errors.Is(err, safefs.ErrTimeout) {

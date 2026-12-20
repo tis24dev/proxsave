@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 )
@@ -83,7 +84,9 @@ type HeldDir struct {
 // Close closes the held directory.
 func (h *HeldDir) Close() { _ = h.File.Close() }
 
-// Fd is the descriptor of the held directory.
+// Fd is the descriptor of the held directory: a bare number, good only while h is reachable
+// and open. A caller that makes a syscall with it keeps h alive (runtime.KeepAlive) until
+// that syscall returns.
 func (h *HeldDir) Fd() int { return int(h.File.Fd()) }
 
 const (
@@ -126,10 +129,13 @@ func ResolveHeldChild(parentPath, name string, perm os.FileMode) (*HeldDir, erro
 		return nil, err
 	}
 	defer parent.Close()
-	if err := syscall.Mkdirat(parent.Fd(), name, uint32(perm.Perm())); err != nil && !errors.Is(err, syscall.EEXIST) {
+	err = syscall.Mkdirat(parent.Fd(), name, uint32(perm.Perm()))
+	runtime.KeepAlive(parent) // Fd() is a bare number: parent must stay open until the syscall is done
+	if err != nil && !errors.Is(err, syscall.EEXIST) {
 		return nil, &os.PathError{Op: "mkdir", Path: full, Err: err}
 	}
 	cur, err := syscall.Openat(parent.Fd(), ".", heldDirFlags, 0)
+	runtime.KeepAlive(parent)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: parentPath, Err: err}
 	}

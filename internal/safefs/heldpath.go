@@ -3,9 +3,19 @@ package safefs
 import (
 	"errors"
 	"os"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
+)
+
+// The syscalls on a number taken from an *os.File. Seams, so a test can look at the
+// descriptor while the call is in flight.
+var (
+	heldRegularOpenat = syscall.Openat
+	heldChown         = syscall.Chown
+	heldChmod         = syscall.Chmod
+	heldChtimes       = os.Chtimes
 )
 
 // oPath is O_PATH on Linux; the syscall package does not export it. A descriptor opened
@@ -33,7 +43,8 @@ func OpenHeldDir(path string) (*os.File, error) {
 // read with fstat on the descriptor, which keeps naming that inode whatever happens to the
 // name afterwards. path only names the file in errors.
 func OpenHeldRegular(dir *os.File, name, path string) (*os.File, error) {
-	fd, err := syscall.Openat(int(dir.Fd()), name, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := heldRegularOpenat(int(dir.Fd()), name, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	runtime.KeepAlive(dir) // dir's number is only good while dir is reachable
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
@@ -53,7 +64,9 @@ func OpenHeldRegular(dir *os.File, name, path string) (*os.File, error) {
 // ChownHeld changes the owner of the inode f holds, through /proc/self/fd (fchown refuses an
 // O_PATH descriptor). path only names the file in the error.
 func ChownHeld(f *os.File, path string, uid, gid int) error {
-	if err := syscall.Chown(ProcFdPath(f.Fd()), uid, gid); err != nil {
+	err := heldChown(ProcFdPath(f.Fd()), uid, gid)
+	runtime.KeepAlive(f) // f.Fd() is a bare number: f must stay open until the syscall is done
+	if err != nil {
 		return &os.PathError{Op: "chown", Path: path, Err: err}
 	}
 	return nil
@@ -62,7 +75,9 @@ func ChownHeld(f *os.File, path string, uid, gid int) error {
 // ChmodHeld changes the mode of the inode f holds, through /proc/self/fd. path only names
 // the file in the error.
 func ChmodHeld(f *os.File, path string, mode os.FileMode) error {
-	if err := syscall.Chmod(ProcFdPath(f.Fd()), chmodSyscallMode(mode)); err != nil {
+	err := heldChmod(ProcFdPath(f.Fd()), chmodSyscallMode(mode))
+	runtime.KeepAlive(f) // f.Fd() is a bare number: f must stay open until the syscall is done
+	if err != nil {
 		return &os.PathError{Op: "chmod", Path: path, Err: err}
 	}
 	return nil
@@ -71,7 +86,8 @@ func ChmodHeld(f *os.File, path string, mode os.FileMode) error {
 // ChtimesHeld sets the access and modification time of the inode f holds, through
 // /proc/self/fd. path only names the file in the error.
 func ChtimesHeld(f *os.File, path string, atime, mtime time.Time) error {
-	err := os.Chtimes(ProcFdPath(f.Fd()), atime, mtime)
+	err := heldChtimes(ProcFdPath(f.Fd()), atime, mtime)
+	runtime.KeepAlive(f) // f.Fd() is a bare number: f must stay open until the syscall is done
 	if err != nil {
 		var pe *os.PathError
 		if errors.As(err, &pe) {
