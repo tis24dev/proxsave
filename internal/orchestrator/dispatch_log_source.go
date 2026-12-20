@@ -66,7 +66,8 @@ func replaced(err error) bool { return errors.Is(err, safefs.ErrNotRegular) }
 // name) for a consumer that takes a path, and returns that path with the function that
 // removes the directory. The open must have succeeded.
 func (s *dispatchSource) privateCopy() (string, func(), error) {
-	dir, err := safefs.Run(context.Background(), "logmkdir", s.path, s.timeout, func() (string, error) {
+	// The directory is made under os.TempDir(), so a timeout names that folder, not the log.
+	dir, err := safefs.Run(context.Background(), "logmkdir", os.TempDir(), s.timeout, func() (string, error) {
 		return s.fs.MkdirTemp("", "proxsave-log-*")
 	})
 	if err != nil {

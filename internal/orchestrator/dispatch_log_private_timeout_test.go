@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +71,10 @@ func TestPrivateCopyMkdirTempIsBoundedByTheTimeout(t *testing.T) {
 	runWithWatchdog(t, "privateCopy", func() { _, _, err = s.privateCopy() })
 	if !errors.Is(err, safefs.ErrTimeout) {
 		t.Fatalf("err = %v, want a timeout", err)
+	}
+	// The timeout names the folder the directory is made in, not the log's own share.
+	if !strings.Contains(err.Error(), os.TempDir()) || strings.Contains(err.Error(), s.path) {
+		t.Fatalf("err = %v, want it to name %s and not the log %s", err, os.TempDir(), s.path)
 	}
 }
 
