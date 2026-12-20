@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"sort"
 	"time"
 )
 
@@ -44,7 +45,7 @@ func walkRootBounded(ctx context.Context, root *os.Root, display, rel string, d 
 	}
 
 	entries, err := Run(ctx, "readdir", path.Join(display, rel), timeout, func() ([]fs.DirEntry, error) {
-		return fs.ReadDir(root.FS(), rel)
+		return readRootDir(root, rel)
 	})
 	if err != nil {
 		if cbErr := fn(rel, d, err); cbErr != nil && cbErr != fs.SkipDir {
@@ -65,4 +66,23 @@ func walkRootBounded(ctx context.Context, root *os.Root, display, rel string, d 
 		}
 	}
 	return nil
+}
+
+// readRootDir lists rel inside root sorted by name. It goes through Root.Open and ReadDir
+// because the fs.FS view of a Root refuses a name that is not valid UTF-8, which is a valid
+// name on Linux.
+func readRootDir(root *os.Root, rel string) ([]fs.DirEntry, error) {
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := f.ReadDir(-1)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	return entries, nil
 }
