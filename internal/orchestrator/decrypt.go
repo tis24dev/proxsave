@@ -740,6 +740,22 @@ func rcloneCopyTo(ctx context.Context, remotePath, localPath string, showProgres
 	return cmd.Run()
 }
 
+// boundedSourceStat stats a path on the backup source (BACKUP_PATH or SECONDARY_PATH, which
+// may be a dead network mount) bounded by timeout; timeout <= 0 stats inline.
+func boundedSourceStat(ctx context.Context, path string, timeout time.Duration) (os.FileInfo, error) {
+	// restoreFS is read here, not in the worker, which can outlive a timeout.
+	fs := restoreFS
+	return safefs.Run(ctx, "stat", path, timeout, func() (os.FileInfo, error) {
+		return fs.Stat(path)
+	})
+}
+
+// sourceStatAborted reports a stat that did not answer (timeout or cancelled context). Any
+// other stat error is left to the copy that follows, which reports it with its own cause.
+func sourceStatAborted(err error) bool {
+	return errors.Is(err, safefs.ErrTimeout) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func copyRawArtifactsToWorkdirWithLogger(ctx context.Context, cand *backupCandidate, workDir string, logger *logging.Logger, timeout time.Duration) (staged stagedFiles, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -804,7 +820,11 @@ func copyRawArtifactsToWorkdirWithLogger(ctx context.Context, cand *backupCandid
 			return stagedFiles{}, fmt.Errorf("copy archive: %w", err)
 		}
 		logging.DebugStep(logger, "stage raw artifacts", "copy metadata to %s", metadataDest)
-		if info, statErr := restoreFS.Stat(cand.RawMetadataPath); statErr == nil && info.Size() > backup.MaxManifestBytes {
+		info, statErr := boundedSourceStat(ctx, cand.RawMetadataPath, timeout)
+		if sourceStatAborted(statErr) {
+			return stagedFiles{}, fmt.Errorf("copy metadata: %w", statErr)
+		}
+		if statErr == nil && info.Size() > backup.MaxManifestBytes {
 			return stagedFiles{}, fmt.Errorf("copy metadata: %w (%d bytes)", safefs.ErrTooLarge, backup.MaxManifestBytes)
 		}
 		if err := copyFileBounded(ctx, restoreFS, cand.RawMetadataPath, metadataDest, timeout); err != nil {
@@ -813,7 +833,10 @@ func copyRawArtifactsToWorkdirWithLogger(ctx context.Context, cand *backupCandid
 		if cand.RawChecksumPath != "" && checksumDest != "" {
 			logging.DebugStep(logger, "stage raw artifacts", "copy checksum to %s", checksumDest)
 			var err error
-			if info, statErr := restoreFS.Stat(cand.RawChecksumPath); statErr == nil && info.Size() > checksumFileReadLimit {
+			info, statErr := boundedSourceStat(ctx, cand.RawChecksumPath, timeout)
+			if sourceStatAborted(statErr) {
+				err = statErr
+			} else if statErr == nil && info.Size() > checksumFileReadLimit {
 				err = fmt.Errorf("%w (%d bytes)", safefs.ErrTooLarge, checksumFileReadLimit)
 			} else {
 				err = copyFileBounded(ctx, restoreFS, cand.RawChecksumPath, checksumDest, timeout)
