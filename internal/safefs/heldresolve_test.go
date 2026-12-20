@@ -174,7 +174,7 @@ func TestResolveHeldDirClosesTheDescriptorOnceWhenTheDeviceCheckFails(t *testing
 		t.Skip("could not get the freed descriptor number back")
 	}
 	defer func() { _ = keep.Close() }()
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -266,7 +266,7 @@ func linkChain(t *testing.T, n int) (first, final string) {
 		t.Fatal(err)
 	}
 	prev := final
-	for i := 0; i < n; i++ {
+	for i := range n {
 		link := filepath.Join(base, "l"+strconv.Itoa(i))
 		if err := os.Symlink(prev, link); err != nil {
 			t.Fatal(err)
@@ -404,7 +404,7 @@ func TestResolveHeldDirLeavesNoDescriptorBehind(t *testing.T) {
 	}
 	before := openFdCount(t)
 	for _, p := range []string{filepath.Join(base, "a", "b"), filepath.Join(base, "l2")} {
-		for i := 0; i < 5; i++ {
+		for range 5 {
 			h, err := ResolveHeldDir(p)
 			if err != nil {
 				t.Fatal(err)

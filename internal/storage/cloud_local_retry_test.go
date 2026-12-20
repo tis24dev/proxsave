@@ -320,7 +320,7 @@ func TestCloudLocalFormEveryUploadTakesANewTempName(t *testing.T) {
 		}
 		return nil, nil
 	}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if err := cs.UploadToRemotePath(context.Background(), archive, filepath.Join(root, filepath.Base(archive)), false); err != nil {
 			t.Fatal(err)
 		}

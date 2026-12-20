@@ -18,13 +18,13 @@ import (
 
 const unsafeStopText = "unsafe paths in the backup, nothing restored"
 
-func analyzeForTest(t *testing.T, entries []rpEntry) (error, string) {
+func analyzeForTest(t *testing.T, entries []rpEntry) (string, error) {
 	t.Helper()
 	rpUseRealFS(t)
 	logger, buf := rpLogger()
 	archive := rpWriteTar(t, entries)
 	_, _, err := AnalyzeRestoreArchive(archive, logger)
-	return err, buf.String()
+	return buf.String(), err
 }
 
 func infoLines(out string) []string {
@@ -38,7 +38,7 @@ func infoLines(out string) []string {
 }
 
 func TestAnalyzeRestoreArchive_DotDotNameStopsBeforeAnyWrite(t *testing.T) {
-	err, out := analyzeForTest(t, []rpEntry{
+	out, err := analyzeForTest(t, []rpEntry{
 		rpDir("./etc/corosync/"),
 		rpFile("./etc/corosync/../../var/x", "x"),
 	})
@@ -84,7 +84,7 @@ func TestAnalyzeRestoreArchive_InsideSymlinkStops(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err, out := analyzeForTest(t, entries)
+			out, err := analyzeForTest(t, entries)
 			if !errors.Is(err, errUnsafeRestoreArchive) {
 				t.Fatalf("err=%v; want errUnsafeRestoreArchive\n%s", err, out)
 			}
@@ -96,7 +96,7 @@ func TestAnalyzeRestoreArchive_InsideSymlinkStops(t *testing.T) {
 }
 
 func TestAnalyzeRestoreArchive_InsideSymlinkLineText(t *testing.T) {
-	_, out := analyzeForTest(t, []rpEntry{
+	out, _ := analyzeForTest(t, []rpEntry{
 		rpSym("./etc/ssh/link", "/etc/cron.d"),
 		rpFile("./etc/ssh/link/marker", "x"),
 	})
@@ -114,7 +114,7 @@ func TestAnalyzeRestoreArchive_InsideSymlinkLineText(t *testing.T) {
 }
 
 func TestAnalyzeRestoreArchive_NotReasonsToStop(t *testing.T) {
-	err, out := analyzeForTest(t, []rpEntry{
+	out, err := analyzeForTest(t, []rpEntry{
 		rpDir("./etc/ssh/"),
 		rpFile("./etc/ssh/real", "x"),
 		rpSym("./etc/ssh/up", "../../../etc/x"),
@@ -130,10 +130,10 @@ func TestAnalyzeRestoreArchive_NotReasonsToStop(t *testing.T) {
 
 func TestAnalyzeRestoreArchive_FiveEntriesThenMore(t *testing.T) {
 	entries := []rpEntry{rpSym("./etc/ssh/link", "/tmp")}
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		entries = append(entries, rpFile(fmt.Sprintf("./etc/ssh/link/f%d", i), "x"))
 	}
-	err, out := analyzeForTest(t, entries)
+	out, err := analyzeForTest(t, entries)
 	if !errors.Is(err, errUnsafeRestoreArchive) {
 		t.Fatalf("err=%v", err)
 	}
@@ -146,7 +146,7 @@ func TestAnalyzeRestoreArchive_FiveEntriesThenMore(t *testing.T) {
 }
 
 func TestAnalyzeRestoreArchive_NonPrintableNameIsQuoted(t *testing.T) {
-	_, out := analyzeForTest(t, []rpEntry{
+	out, _ := analyzeForTest(t, []rpEntry{
 		rpFile("./etc/x\x1b[2J/../../y", "x"),
 	})
 	if strings.Contains(out, "\x1b[2J") {
@@ -158,7 +158,7 @@ func TestAnalyzeRestoreArchive_NonPrintableNameIsQuoted(t *testing.T) {
 }
 
 func TestAnalyzeRestoreArchive_DebugEvidenceComesFirst(t *testing.T) {
-	_, out := analyzeForTest(t, []rpEntry{
+	out, _ := analyzeForTest(t, []rpEntry{
 		rpFile("./etc/ssh/../x", "x"),
 	})
 	lines := rpLines(out)
@@ -315,7 +315,7 @@ func TestAnalyzeRestoreArchive_DotDotInHardlinkTargetOrPaddedNameStops(t *testin
 		"padded leading name": {rpDir("./etc/ssh/"), rpFile(" ../etc/x", "x")},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err, out := analyzeForTest(t, entries)
+			out, err := analyzeForTest(t, entries)
 			if !errors.Is(err, errUnsafeRestoreArchive) {
 				t.Fatalf("err=%v\n%s", err, out)
 			}

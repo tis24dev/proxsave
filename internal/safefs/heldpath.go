@@ -89,8 +89,7 @@ func ChtimesHeld(f *os.File, path string, atime, mtime time.Time) error {
 	err := heldChtimes(ProcFdPath(f.Fd()), atime, mtime)
 	runtime.KeepAlive(f) // f.Fd() is a bare number: f must stay open until the syscall is done
 	if err != nil {
-		var pe *os.PathError
-		if errors.As(err, &pe) {
+		if pe, ok := errors.AsType[*os.PathError](err); ok {
 			err = pe.Err
 		}
 		return &os.PathError{Op: "chtimes", Path: path, Err: err}

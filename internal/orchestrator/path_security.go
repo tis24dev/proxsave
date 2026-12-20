@@ -317,7 +317,7 @@ func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, par
 // the empty and "." ones and keeping every "..".
 func splitTargetPath(target string) []string {
 	var parts []string
-	for _, part := range strings.Split(filepath.ToSlash(target), "/") {
+	for part := range strings.SplitSeq(filepath.ToSlash(target), "/") {
 		if part != "" && part != "." {
 			parts = append(parts, part)
 		}

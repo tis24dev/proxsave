@@ -127,7 +127,7 @@ func rpExists(path string) bool {
 
 func rpLines(out string) []string {
 	var lines []string
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if l != "" {
 			lines = append(lines, l)
 		}

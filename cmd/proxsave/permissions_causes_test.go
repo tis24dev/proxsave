@@ -19,7 +19,7 @@ func permissionsLog(t *testing.T, path string) (string, backupPermissionsOutcome
 	cfg := &config.Config{BackupUser: usr, BackupGroup: grp, BackupPath: path, FsIoTimeoutSeconds: 5}
 	logger, buf := bufLogger()
 	out := applyBackupPermissionsOutcome(context.Background(), cfg, logger, false)
-	for _, l := range strings.Split(buf.String(), "\n") {
+	for l := range strings.SplitSeq(buf.String(), "\n") {
 		if strings.Contains(l, "/proc/self/fd") && !strings.Contains(l, " DEBUG ") {
 			t.Errorf("a descriptor path reached the operator: %s", l)
 		}
@@ -29,7 +29,7 @@ func permissionsLog(t *testing.T, path string) (string, backupPermissionsOutcome
 
 func wantLine(t *testing.T, log, want string) {
 	t.Helper()
-	for _, l := range strings.Split(log, "\n") {
+	for l := range strings.SplitSeq(log, "\n") {
 		if strings.HasSuffix(l, want) {
 			return
 		}

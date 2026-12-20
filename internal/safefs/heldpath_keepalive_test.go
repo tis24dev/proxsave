@@ -28,7 +28,7 @@ func fdOfProcPath(t *testing.T, p string) int {
 
 // letFinalizersRun collects what is unreachable and gives the finalizer goroutine time.
 func letFinalizersRun() {
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)
 	}

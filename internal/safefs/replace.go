@@ -28,7 +28,7 @@ type Replacer interface {
 type osReplacer struct{}
 
 func (osReplacer) OpenFile(path string, flag int, perm os.FileMode) (*os.File, error) {
-	return os.OpenFile(path, flag, perm)
+	return OpenFileUnderRoot(path, flag, perm)
 }
 func (osReplacer) Rename(oldpath, newpath string) error { return os.Rename(oldpath, newpath) }
 func (osReplacer) Remove(path string) error             { return os.Remove(path) }
@@ -38,7 +38,7 @@ func (osReplacer) Remove(path string) error             { return os.Remove(path)
 // plain create; nothing is chmodded, so a share that refuses chmod changes nothing.
 func createExclusiveTemp(fsys Replacer, dir string, perm os.FileMode) (*os.File, error) {
 	var lastErr error
-	for i := 0; i < replaceTempAttempts; i++ {
+	for range replaceTempAttempts {
 		var rnd [8]byte
 		if _, err := rand.Read(rnd[:]); err != nil {
 			return nil, err

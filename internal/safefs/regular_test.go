@@ -164,7 +164,7 @@ func TestResolveHeldChild(t *testing.T) {
 
 	// An existing directory is opened, a local link is followed.
 	root2 := t.TempDir()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		d, err := ResolveHeldChild(root2, "daemon", 0o755)
 		if err != nil || d.LeavesShare {
 			t.Fatalf("daemon: %v leaves=%v", err, d != nil && d.LeavesShare)

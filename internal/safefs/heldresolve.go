@@ -278,7 +278,7 @@ func openHeldComponent(cur int, name string) (int, error) {
 // to be opened physically; empty and "." components are dropped.
 func splitPathComponents(p string) []string {
 	var out []string
-	for _, c := range strings.Split(p, "/") {
+	for c := range strings.SplitSeq(p, "/") {
 		if c != "" && c != "." {
 			out = append(out, c)
 		}

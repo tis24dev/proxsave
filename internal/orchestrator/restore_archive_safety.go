@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -39,12 +40,7 @@ type unsafeRestoreEntry struct {
 // hasDotDotSegment reports whether a tar name has a ".." segment once it is
 // trimmed the way the write path trims it.
 func hasDotDotSegment(name string) bool {
-	for _, seg := range strings.Split(strings.TrimSpace(name), "/") {
-		if seg == ".." {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.Split(strings.TrimSpace(name), "/"), "..")
 }
 
 // restoreEntryCleanName is the archive-relative name an entry is written at.
@@ -342,8 +338,7 @@ func (l extractedLinks) crossed(destRoot, name string, includeSelf bool) string 
 		return nil
 	}
 	_, err = walkPathWithinRootFS(restoreFS, lexicalRoot, canonicalRoot, canonicalRoot, parts, true, maxPathSecuritySymlinkHops, name, visit)
-	var hit *errCrossedExtractedLink
-	if errors.As(err, &hit) {
+	if hit, ok := errors.AsType[*errCrossedExtractedLink](err); ok {
 		return hit.stored
 	}
 	return ""

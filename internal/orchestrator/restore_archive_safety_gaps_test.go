@@ -29,7 +29,7 @@ func TestAnalyzeRestoreArchive_RemapDecidesWhichSymlinkAnEntryIsBelow(t *testing
 }
 
 func TestAnalyzeRestoreArchive_SymlinkNameIsQuotedInTheLine(t *testing.T) {
-	_, out := analyzeForTest(t, []rpEntry{
+	out, _ := analyzeForTest(t, []rpEntry{
 		rpSym("./etc/l\x1b[31mk", "/tmp"),
 		rpFile("./etc/l\x1b[31mk/f", "x"),
 	})
