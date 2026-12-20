@@ -143,11 +143,11 @@ func TestCollectorCopyBackupSample_CopiesFile(t *testing.T) {
 	}
 
 	destDir := filepath.Join(tmp, "samples")
-	if err := c.copyBackupSample(context.Background(), src, destDir, "sample"); err != nil {
+	if err := c.copyBackupSample(context.Background(), src, tmp, destDir, "sample"); err != nil {
 		t.Fatalf("copyBackupSample error: %v", err)
 	}
 
-	dest := filepath.Join(destDir, filepath.Base(src))
+	dest := filepath.Join(destDir, "backup.tar")
 	got, err := os.ReadFile(dest)
 	if err != nil {
 		t.Fatalf("ReadFile(%s): %v", dest, err)

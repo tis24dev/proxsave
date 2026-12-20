@@ -120,7 +120,7 @@ func TestPVEBackupIncludePatternWithTrailingSlashStoragePath(t *testing.T) {
 		if err := c.collectDetailedPVEBackups(context.Background(), storage, filepath.Join(tempDir, "meta"), 5*time.Second); err != nil {
 			t.Fatalf("collectDetailedPVEBackups: %v", err)
 		}
-		_, err := os.Stat(filepath.Join(tempDir, "var/lib/pve-cluster/selected_backups", "local", backupName))
+		_, err := os.Stat(filepath.Join(tempDir, "var/lib/pve-cluster/selected_backups", "local", "dump", backupName))
 		return err == nil
 	}
 

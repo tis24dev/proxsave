@@ -1,0 +1,183 @@
+package backup
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type sampleLayout struct {
+	base, staging, storage, guest, outside string
+}
+
+func newSampleLayout(t *testing.T) sampleLayout {
+	t.Helper()
+	base := t.TempDir()
+	l := sampleLayout{
+		base:    base,
+		staging: filepath.Join(base, "staging"),
+		storage: filepath.Join(base, "storage"),
+		outside: filepath.Join(base, "outside"),
+	}
+	l.guest = filepath.Join(l.storage, "images", "100", "subvol-100-disk-0.subvol")
+	for _, d := range []string{l.staging, l.guest, l.outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return l
+}
+
+func sampleWrite(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func sampleSymlink(t *testing.T, target, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func sampleRun(t *testing.T, l sampleLayout, small bool, include string) {
+	t.Helper()
+	cfg := GetDefaultCollectorConfig()
+	cfg.BackupSmallPVEBackups = small
+	cfg.MaxPVEBackupSizeBytes = 100 << 20
+	cfg.PVEBackupIncludePattern = include
+	c := NewCollector(newTestLogger(), cfg, l.staging, "pve", false)
+	meta := filepath.Join(l.staging, "meta")
+	if err := os.MkdirAll(meta, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st := pveStorageEntry{Name: "local", Path: l.storage, Type: "btrfs"}
+	if err := c.collectDetailedPVEBackups(context.Background(), st, meta, 0); err != nil {
+		t.Fatalf("collectDetailedPVEBackups: %v", err)
+	}
+}
+
+func sampleRead(t *testing.T, path string) (string, os.FileMode) {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b), fi.Mode()
+}
+
+func sampleDir(l sampleLayout, kind string) string {
+	return filepath.Join(l.staging, "var/lib/pve-cluster", kind, "local")
+}
+
+func TestPVESamplesKeepTheirPathInTheStorage(t *testing.T) {
+	for _, kind := range []string{"small_backups", "selected_backups"} {
+		t.Run(kind, func(t *testing.T) {
+			l := newSampleLayout(t)
+			sampleWrite(t, filepath.Join(l.guest, "a.log"), "FIRST\n", 0o644)
+			sampleWrite(t, filepath.Join(l.guest, "var", "log", "a.log"), "SECOND\n", 0o640)
+			sampleWrite(t, filepath.Join(l.storage, "dump", "a.log"), "THIRD\n", 0o600)
+			if kind == "small_backups" {
+				sampleRun(t, l, true, "")
+			} else {
+				sampleRun(t, l, false, "subvol-100")
+			}
+			root := sampleDir(l, kind)
+			rel := filepath.Join("images", "100", "subvol-100-disk-0.subvol")
+			want := map[string]string{
+				filepath.Join(rel, "a.log"):               "FIRST\n",
+				filepath.Join(rel, "var", "log", "a.log"): "SECOND\n",
+			}
+			if kind == "small_backups" {
+				want[filepath.Join("dump", "a.log")] = "THIRD\n"
+			}
+			for p, content := range want {
+				got, _ := sampleRead(t, filepath.Join(root, p))
+				if got != content {
+					t.Errorf("%s: got %q, want %q", p, got, content)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(root, "a.log")); err == nil {
+				t.Errorf("a flat %s/a.log exists", kind)
+			}
+		})
+	}
+}
+
+func TestPVESamplesPlantedSymlinkDoesNotTouchTheHost(t *testing.T) {
+	for _, mode := range []string{"small", "include"} {
+		t.Run(mode, func(t *testing.T) {
+			l := newSampleLayout(t)
+			victim := filepath.Join(l.outside, "victim.rc")
+			sampleWrite(t, victim, "HOST-ORIGINAL\n", 0o644)
+			sampleSymlink(t, victim, filepath.Join(l.guest, "a.log"))
+			sampleWrite(t, filepath.Join(l.guest, "var", "log", "a.log"), "GUEST-PAYLOAD\n", os.ModeSetuid|0o755)
+			if mode == "small" {
+				sampleRun(t, l, true, "")
+			} else {
+				sampleRun(t, l, false, "subvol-100")
+			}
+			got, fi := sampleRead(t, victim)
+			if got != "HOST-ORIGINAL\n" || fi != 0o644 {
+				t.Fatalf("host file changed: %q %v", got, fi)
+			}
+			kind := map[string]string{"small": "small_backups", "include": "selected_backups"}[mode]
+			rel := filepath.Join("images", "100", "subvol-100-disk-0.subvol")
+			link, err := os.Readlink(filepath.Join(sampleDir(l, kind), rel, "a.log"))
+			if err != nil || link != victim {
+				t.Fatalf("the symlink sample is not stored as a symlink: %q %v", link, err)
+			}
+			if got, _ := sampleRead(t, filepath.Join(sampleDir(l, kind), rel, "var", "log", "a.log")); got != "GUEST-PAYLOAD\n" {
+				t.Fatalf("the second sample is missing: %q", got)
+			}
+		})
+	}
+}
+
+func TestPVESamplesRelativeSymlinkCreatesNothingOutside(t *testing.T) {
+	l := newSampleLayout(t)
+	smallDir := sampleDir(l, "small_backups")
+	rel, err := filepath.Rel(l.base, smallDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(strings.Split(rel, string(os.PathSeparator)))
+	target := strings.Repeat("../", n) + "outside/created.sh"
+	dirs := make([]string, n)
+	for i := range dirs {
+		dirs[i] = fmt.Sprintf("d%d", i+1)
+	}
+	linkDir := filepath.Join(append([]string{l.guest}, dirs...)...)
+	sampleWrite(t, filepath.Join(l.guest, "outside", "created.sh"), "GUEST-DECOY\n", 0o644)
+	sampleSymlink(t, target, filepath.Join(linkDir, "a.log"))
+	sampleWrite(t, filepath.Join(linkDir, "zz", "a.log"), "GUEST-CREATED\n", 0o755)
+	sampleRun(t, l, true, "")
+	if _, err := os.Lstat(filepath.Join(l.outside, "created.sh")); err == nil {
+		t.Fatal("a file was created outside the staging directory")
+	}
+	if got, _ := sampleRead(t, filepath.Join(l.guest, "outside", "created.sh")); got != "GUEST-DECOY\n" {
+		t.Fatalf("decoy changed: %q", got)
+	}
+	got, _ := sampleRead(t, filepath.Join(smallDir, "images", "100", "subvol-100-disk-0.subvol", filepath.Join(dirs...), "zz", "a.log"))
+	if got != "GUEST-CREATED\n" {
+		t.Fatalf("the regular sample is missing: %q", got)
+	}
+}

@@ -888,7 +888,7 @@ func TestPVEStorageFormattingParsingAndPatternEdges(t *testing.T) {
 	if err := os.WriteFile(destBase, []byte("x"), 0o644); err != nil {
 		t.Fatalf("write destBase: %v", err)
 	}
-	if err := collector.copyBackupSample(context.Background(), outside, filepath.Join(destBase, "samples"), "sample"); err == nil {
+	if err := collector.copyBackupSample(context.Background(), outside, filepath.Dir(outside), filepath.Join(destBase, "samples"), "sample"); err == nil {
 		t.Fatal("expected copyBackupSample ensureDir failure")
 	}
 }

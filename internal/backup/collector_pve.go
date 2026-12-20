@@ -1726,7 +1726,7 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 			totalSize += info.Size()
 
 			if smallDir != "" && info.Size() <= c.config.MaxPVEBackupSizeBytes {
-				if err := c.copyBackupSample(ctx, fullPath, smallDir, fmt.Sprintf("small PVE backup %s", name)); err != nil {
+				if err := c.copyBackupSample(ctx, fullPath, readPath, smallDir, fmt.Sprintf("small PVE backup %s", name)); err != nil {
 					c.logger.Debug("Failed to copy small backup %s: %v", fullPath, err)
 				}
 			}
@@ -1739,7 +1739,7 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 				hostPath = filepath.Join(storage.Path, rel)
 			}
 			if includeDir != "" && strings.Contains(hostPath, includePattern) {
-				if err := c.copyBackupSample(ctx, fullPath, includeDir, fmt.Sprintf("selected PVE backup %s", name)); err != nil {
+				if err := c.copyBackupSample(ctx, fullPath, readPath, includeDir, fmt.Sprintf("selected PVE backup %s", name)); err != nil {
 					c.logger.Debug("Failed to copy pattern backup %s: %v", fullPath, err)
 				}
 			}
@@ -1913,12 +1913,17 @@ func matchPattern(name, pattern string) bool {
 	return matched
 }
 
-func (c *Collector) copyBackupSample(ctx context.Context, src, destDir, description string) error {
+// copyBackupSample stores src under destDir at its path below readRoot, so two samples
+// with one file name never share a staging file.
+func (c *Collector) copyBackupSample(ctx context.Context, src, readRoot, destDir, description string) error {
+	rel, err := filepath.Rel(readRoot, src)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("sample %s is not below %s", src, readRoot)
+	}
 	if err := c.ensureDir(destDir); err != nil {
 		return err
 	}
-	dest := filepath.Join(destDir, filepath.Base(src))
-	return c.safeCopyFile(ctx, src, dest, description)
+	return c.safeCopyFile(ctx, src, filepath.Join(destDir, rel), description)
 }
 
 func (c *Collector) writePatternSummary(storage pveStorageEntry, analysisDir string, writers []*patternWriter, totalFiles, totalSize int64) (err error) {
