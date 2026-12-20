@@ -65,19 +65,21 @@ func replaced(err error) bool { return errors.Is(err, safefs.ErrNotRegular) }
 // privateCopy writes the log to a new file in a private directory (0700, the log's base
 // name) for a consumer that takes a path, and returns that path with the function that
 // removes the directory. The open must have succeeded.
-func (s *dispatchSource) privateCopy() (path string, cleanup func(), err error) {
+func (s *dispatchSource) privateCopy() (string, func(), error) {
 	dir, err := s.fs.MkdirTemp("", "proxsave-log-*")
 	if err != nil {
 		return "", func() {}, err
 	}
-	cleanup = func() { _ = s.fs.RemoveAll(dir) }
-	path = filepath.Join(dir, filepath.Base(s.path))
+	cleanup := func() { _ = s.fs.RemoveAll(dir) }
+	// path is read by the worker, which can outlive a timeout: it is never reassigned.
+	path := filepath.Join(dir, filepath.Base(s.path))
+	body := s.reader()
 	_, err = safefs.Run(context.Background(), "logprivate", s.path, s.timeout, func() (struct{}, error) {
 		out, err := s.fs.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return struct{}{}, err
 		}
-		_, err = io.Copy(out, s.reader())
+		_, err = io.Copy(out, body)
 		if cerr := out.Close(); err == nil {
 			err = cerr
 		}
