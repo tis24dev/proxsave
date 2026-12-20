@@ -116,6 +116,8 @@ type CloudStorage struct {
 	ownerCache     map[string]remoteOwner
 	logPathMu      sync.Mutex
 	logPathMissing bool
+	// budgetNoted is set once the pass has said it stopped for its budget.
+	budgetNoted bool
 	// hostname is this machine's name, resolved once at construction: retention
 	// only prunes backups this host owns.
 	hostname string
@@ -2800,19 +2802,65 @@ func (c *CloudStorage) ApplyRetention(ctx context.Context, config RetentionConfi
 		return 0, nil
 	}
 
+	// One budget for everything the pass deletes, archives, their logs and the orphan
+	// logs alike (see retentionPassContext).
+	passCtx, endPass := c.retentionPassContext(ctx)
+	defer endPass()
+	c.budgetNoted = false
+
 	// Apply appropriate retention policy
 	if config.Policy == "gfs" {
-		deleted, err = c.applyGFSRetention(ctx, backups, config)
+		deleted, err = c.applyGFSRetention(passCtx, backups, config)
 	} else {
-		deleted, err = c.applySimpleRetention(ctx, backups, config.MaxBackups)
+		deleted, err = c.applySimpleRetention(passCtx, backups, config.MaxBackups)
 	}
 	if err != nil {
 		return deleted, err
 	}
-	if err := c.pruneOrphanLogs(ctx, backups); err != nil {
+	if err := c.pruneOrphanLogs(passCtx, backups); err != nil {
 		return deleted, err
 	}
 	return deleted, nil
+}
+
+// errRetentionBudget is the cause of the context of a cloud retention pass whose budget
+// ran out: a pass that stops for it is not an error, the rest is left for the next backup.
+var errRetentionBudget = errors.New("retention pass budget used")
+
+// retentionPassContext bounds the whole deletion work of one cloud retention pass by ONE
+// budget of RCLONE_TIMEOUT_OPERATION. Before it, every archive got a fresh budget of its
+// own (boundManagementCtx), so the pass lasted as long as the remote had entries to
+// delete, with the backup lock held. 0 is no pass budget, as it is no upload limit; a
+// context that already has a deadline keeps it, and the calls inside share it.
+func (c *CloudStorage) retentionPassContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok || c.config == nil || c.config.RcloneTimeoutOperation <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeoutCause(ctx, time.Duration(c.config.RcloneTimeoutOperation)*time.Second, errRetentionBudget)
+}
+
+// retentionBudgetSpent reports whether ctx is done because the pass budget ran out (and
+// not because the run was cancelled).
+func retentionBudgetSpent(ctx context.Context) bool {
+	return ctx.Err() != nil && errors.Is(context.Cause(ctx), errRetentionBudget)
+}
+
+// stopForBudget records that the pass stopped for its budget with remaining archives not
+// attempted, and says so once. The archives count as not deleted, so the outcome line
+// that follows reports "n of m".
+func (c *CloudStorage) stopForBudget(remaining int) {
+	c.retTally.notDeleted += remaining
+	c.logger.Debug("Cloud storage: retention - the pass budget of %ds is used, %d archive(s) not attempted", c.config.RcloneTimeoutOperation, remaining)
+	c.noteBudgetStop()
+}
+
+// noteBudgetStop prints the stop line, once per pass.
+func (c *CloudStorage) noteBudgetStop() {
+	if c.budgetNoted {
+		return
+	}
+	c.budgetNoted = true
+	c.logger.Info("  Deletion stopped after %ds, the rest at the next backup", c.config.RcloneTimeoutOperation)
 }
 
 // pruneOrphanLogs runs the orphan-log pass (log_orphans.go) on CLOUD_LOG_PATH once
@@ -2846,6 +2894,11 @@ func (c *CloudStorage) pruneOrphanLogs(ctx context.Context, backups []*types.Bac
 		remove: c.deleteLogObject,
 	}, backups, c.retTally.removed)
 	mergeOrphanLogs(&c.lastRet, &c.retTally, res)
+	if res.stopped != nil && retentionBudgetSpent(ctx) {
+		// The budget of the pass ran out here: not an error, the rest is for the next backup.
+		c.noteBudgetStop()
+		return nil
+	}
 	return res.stopped
 }
 
@@ -2988,6 +3041,10 @@ func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.Backu
 
 	for i, backup := range backups {
 		if err := ctx.Err(); err != nil {
+			if retentionBudgetSpent(ctx) {
+				c.stopForBudget(len(backups) - i)
+				break
+			}
 			return deleted, err
 		}
 
@@ -3000,6 +3057,10 @@ func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.Backu
 			if ctxErr := ctx.Err(); ctxErr != nil && err == ctxErr {
 				// Cancelled before this backup was touched: stop as the check above
 				// does, without counting it as not deleted.
+				if retentionBudgetSpent(ctx) {
+					c.stopForBudget(len(backups) - i)
+					break
+				}
 				return deleted, ctxErr
 			}
 			if !errors.Is(err, errBackupSidecarDeleteOnly) {
@@ -3023,9 +3084,14 @@ func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.Backu
 
 		// Pause after each batch to avoid API rate limits
 		if batchSize > 0 && deleted%batchSize == 0 && i < len(backups)-1 {
+			// The pause is part of the budget: it never runs past a deadline.
+			pause := batchPause
+			if deadline, ok := ctx.Deadline(); ok {
+				pause = max(min(pause, time.Until(deadline)), 0)
+			}
 			c.logger.Debug("Batch of %d deletions completed, pausing for %v to avoid API rate limits",
-				batchSize, batchPause)
-			c.sleep(batchPause)
+				batchSize, pause)
+			c.sleep(pause)
 		}
 	}
 
