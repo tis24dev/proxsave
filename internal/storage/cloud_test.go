@@ -1309,7 +1309,8 @@ func TestCloudStorageApplyGFSRetentionKeepsMinimumDailyBackup(t *testing.T) {
 	}
 	retentionCfg := RetentionConfig{Policy: "gfs", Daily: 0, Weekly: 0, Monthly: 0, Yearly: -1}
 
-	deleted, err := cs.applyGFSRetention(context.Background(), backups, retentionCfg, -1)
+	plan := cs.applyGFSRetention(backups, retentionCfg)
+	deleted, err := cs.deleteBatched(context.Background(), plan.toDelete, plan.all, -1)
 	if err != nil {
 		t.Fatalf("applyGFSRetention() error = %v", err)
 	}
