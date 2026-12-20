@@ -1118,9 +1118,9 @@ func TestSecondaryStorage_Store_ModeNotSetWithoutOwnershipIsReported(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.chmodErr != nil {
-				prev := secondaryChmod
-				secondaryChmod = func(context.Context, string, os.FileMode, time.Duration) error { return tc.chmodErr }
-				t.Cleanup(func() { secondaryChmod = prev })
+				prev := secondaryFchmod
+				secondaryFchmod = func(*os.File, os.FileMode) error { return tc.chmodErr }
+				t.Cleanup(func() { secondaryFchmod = prev })
 			}
 			var buf strings.Builder
 			logger := logging.New(types.LogLevelDebug, false)
@@ -1172,12 +1172,12 @@ func TestSecondaryStorage_Store_ModeSkippedOnFAT(t *testing.T) {
 	} {
 		t.Run(string(tc.fsType), func(t *testing.T) {
 			calls := 0
-			prev := secondaryChmod
-			secondaryChmod = func(context.Context, string, os.FileMode, time.Duration) error {
+			prev := secondaryFchmod
+			secondaryFchmod = func(*os.File, os.FileMode) error {
 				calls++
 				return &os.PathError{Op: "chmod", Path: "x", Err: fs.ErrPermission}
 			}
-			t.Cleanup(func() { secondaryChmod = prev })
+			t.Cleanup(func() { secondaryFchmod = prev })
 
 			var buf strings.Builder
 			logger := logging.New(types.LogLevelDebug, false)

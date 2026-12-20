@@ -322,9 +322,9 @@ func (s *SecondaryStorage) countBackups(ctx context.Context) int {
 // cleanup and never turns a committed copy into a reported failure.
 var secondaryCloseSourceFile = func(f *os.File) error { return f.Close() }
 
-// secondaryChmod is the chmod copyFile mirrors the source mode with; a seam so a test can
-// make it fail.
-var secondaryChmod = safefs.Chmod
+// secondaryFchmod is the chmod copyFile mirrors the source mode with, on the open temp file;
+// a seam so a test can make it fail or swap the temp name under it.
+var secondaryFchmod = func(f *os.File, mode os.FileMode) error { return f.Chmod(mode) }
 
 // secondaryOpenSource opens the source of a copy: no symlink is followed and only a
 // regular file is accepted. A seam so a test can make the open hang like a dead mount.
@@ -432,24 +432,39 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	}); err != nil {
 		return fmt.Errorf("failed to sync temporary file %s: %w", tempName, err)
 	}
-	_, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
-		return struct{}{}, tempFile.Close()
-	})
-	tempFile = nil
-	if closeErr != nil {
-		return fmt.Errorf("failed to close temporary file %s: %w", tempName, closeErr)
-	}
 
+	// Mode and times go on the open descriptor, never on the temp's name: the share's writer
+	// can swap the name for a symlink at any time.
 	var modeErr error
 	if s.fsInfo != nil && s.fsInfo.Type.hasNoUnixModes() {
 		s.logger.Debug("Secondary storage: mode of %s not mirrored (%s has no Unix permissions)", filepath.Base(dest), s.fsInfo.Type)
-	} else if modeErr = secondaryChmod(ctx, tempName, sourceInfo.Mode(), to); modeErr != nil {
-		s.logger.Debug("Secondary storage: unable to mirror permissions on %s: %v", tempName, modeErr)
+	} else {
+		_, modeErr = safefs.Run(ctx, "chmod", tempName, to, func() (struct{}, error) {
+			return struct{}{}, secondaryFchmod(tempFile, sourceInfo.Mode())
+		})
+		if modeErr != nil {
+			s.logger.Debug("Secondary storage: unable to mirror permissions on %s: %v", tempName, modeErr)
+		}
 	}
-	if _, err := safefs.Run(ctx, "secondary-chtimes", tempName, to, func() (struct{}, error) {
-		return struct{}{}, os.Chtimes(tempName, sourceInfo.ModTime(), sourceInfo.ModTime())
-	}); err != nil {
-		s.logger.Debug("Secondary storage: unable to mirror timestamps on %s: %v", tempName, err)
+	_, timesErr := safefs.Run(ctx, "secondary-chtimes", tempName, to, func() (struct{}, error) {
+		return struct{}{}, os.Chtimes(safefs.ProcFdPath(tempFile.Fd()), sourceInfo.ModTime(), sourceInfo.ModTime())
+	})
+	if timesErr != nil {
+		s.logger.Debug("Secondary storage: unable to mirror timestamps on %s: %v", tempName, timesErr)
+	}
+	// An abandoned worker may still use the descriptor (and /proc/self/fd/<n>): it is not
+	// closed here, the finalizer closes it once the worker is done.
+	abandoned := safefs.IsAbandoned(modeErr) || safefs.IsAbandoned(timesErr)
+	if !abandoned {
+		_, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
+			return struct{}{}, tempFile.Close()
+		})
+		tempFile = nil
+		if closeErr != nil {
+			return fmt.Errorf("failed to close temporary file %s: %w", tempName, closeErr)
+		}
+	} else {
+		tempFile = nil
 	}
 
 	if err := safefs.Rename(ctx, tempName, dest, to); err != nil {

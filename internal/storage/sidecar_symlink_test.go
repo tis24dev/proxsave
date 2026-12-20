@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tis24dev/proxsave/internal/config"
 	"github.com/tis24dev/proxsave/internal/types"
@@ -114,4 +115,90 @@ func TestSecondaryStoreSkipsASymlinkedSidecarWithoutReportingAFailure(t *testing
 	if !strings.Contains(out.String(), "skipping sidecar "+filepath.Base(archive)+".metadata.sha256: not a regular file") {
 		t.Fatalf("the skip is not in the DEBUG evidence:\n%s", out.String())
 	}
+}
+
+// The mode and the times of the copy are set on the temp file's descriptor: a share writer
+// that renames a symlink over the temp name during the copy must not get the file it names
+// chmodded or touched.
+func TestSecondaryCopyFileMirrorsModeAndTimeOnTheTempDescriptor(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(victim, old, old); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, []byte("payload"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	srcTime := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
+	if err := os.Chtimes(src, srcTime, srcTime); err != nil {
+		t.Fatal(err)
+	}
+	restore := swapTempForSymlinkBeforeModeStep(t, dir, victim)
+	t.Cleanup(restore)
+
+	s, err := NewSecondaryStorage(&config.Config{SecondaryEnabled: true, SecondaryPath: dir}, newTestLogger(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.fsInfo = &FilesystemInfo{Path: dir, Type: FilesystemExt4}
+	dest := filepath.Join(dir, "out")
+	if err := s.copyFile(context.Background(), src, dest, nil); err != nil {
+		t.Fatalf("copyFile: %v", err)
+	}
+	if fi, err := os.Stat(victim); err != nil || fi.Mode().Perm() != 0o644 || !fi.ModTime().Equal(old) {
+		t.Fatalf("the file behind the planted link was touched: mode %v mtime %v (%v)", fi.Mode().Perm(), fi.ModTime(), err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatalf("victim content %q", b)
+	}
+}
+
+// Without a swap the copy gets the source's mode and modification time, as before.
+func TestSecondaryCopyFileMirrorsModeAndTime(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, []byte("payload"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	srcTime := time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
+	if err := os.Chtimes(src, srcTime, srcTime); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewSecondaryStorage(&config.Config{SecondaryEnabled: true, SecondaryPath: dir}, newTestLogger(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.fsInfo = &FilesystemInfo{Path: dir, Type: FilesystemExt4}
+	dest := filepath.Join(dir, "out")
+	if err := s.copyFile(context.Background(), src, dest, nil); err != nil {
+		t.Fatalf("copyFile: %v", err)
+	}
+	if fi, err := os.Stat(dest); err != nil || fi.Mode().Perm() != 0o640 || !fi.ModTime().Equal(srcTime) {
+		t.Fatalf("the copy has mode %v mtime %v (%v), want 0640 and the source time", fi.Mode().Perm(), fi.ModTime(), err)
+	}
+}
+
+// swapTempForSymlinkBeforeModeStep makes the chmod seam first replace the temp file in dir by a
+// symlink to victim (the rename a share writer does), then run the real chmod by name.
+func swapTempForSymlinkBeforeModeStep(t *testing.T, dir, victim string) (restore func()) {
+	t.Helper()
+	prev := secondaryFchmod
+	secondaryFchmod = func(f *os.File, mode os.FileMode) error {
+		path := f.Name()
+		if filepath.Dir(path) == dir && strings.HasPrefix(filepath.Base(path), ".tmp-") {
+			if err := os.Remove(path); err != nil {
+				t.Error(err)
+			}
+			if err := os.Symlink(victim, path); err != nil {
+				t.Error(err)
+			}
+		}
+		return prev(f, mode)
+	}
+	return func() { secondaryFchmod = prev }
 }
