@@ -245,27 +245,9 @@ func resolveUserGroupIDs(userName, groupName string) (int, int, error) {
 	return uid, gid, nil
 }
 
-// applyDirOwnershipRecursive walks a directory tree and applies chown to all
-// entries, a conservative chmod (0750) on directories, and chmod 0640
-// (backup.SharedArtifactFilePerm) on the files of a backup set
-// (storage.IsBackupSetFile), so BACKUP_GROUP can read the backups earlier runs
-// left. Every other file keeps its mode. This matches the intent of the Bash
-// version but avoids touching unrelated system paths.
-//
-// The walk goes through an *os.Root on the directory (safefs.WalkRootBounded), and each
-// chown and chmod is done through that root on a root-relative name, so an entry swapped
-// for a symlink during the walk cannot move a root chown or chmod outside the tree.
-// The directory reads themselves are bounded
-// by FS_IO_TIMEOUT (filepath.WalkDir's internal readdir/lstat would otherwise
-// block forever in an uninterruptible syscall on a dead/stale mount). In dry-run
-// it mutates nothing, matching the read-only dry-run security preflight.
-//
-// An entry whose chown or chmod failed does not stop the walk; failed is the count of
-// such entries. err is the error that stopped the walk itself (a cancelled context).
-// rootChmod is the chmod of a walked entry, through the walk's root. A seam so a test can
-// make one entry fail: an unprivileged owner can chmod anything it owns.
-// It opens the final component without following a symlink and checks it is the type the
-// walk saw (a directory, or a regular file).
+// rootChmod is the chmod of a walked entry, through the walk's root: the final component is
+// opened without following a symlink and must be the type the walk saw. A seam so a test
+// can swap an entry or make one fail.
 var rootChmod = func(root *os.Root, rel string, mode os.FileMode, wantDir bool) error {
 	return safefs.ChmodNoFollowIn(root, rel, mode, wantDir)
 }
@@ -273,6 +255,18 @@ var rootChmod = func(root *os.Root, rel string, mode os.FileMode, wantDir bool) 
 // rootLchown is the chown of a walked entry, through the walk's root; a seam like rootChmod.
 var rootLchown = func(root *os.Root, rel string, uid, gid int) error { return root.Lchown(rel, uid, gid) }
 
+// applyDirOwnershipRecursive walks a directory tree and applies chown to all entries, a
+// conservative chmod (0750) on directories, and chmod 0640 (backup.SharedArtifactFilePerm)
+// on the files of a backup set (storage.IsBackupSetFile), so BACKUP_GROUP can read the
+// backups earlier runs left. Every other file keeps its mode.
+//
+// The walk goes through an *os.Root on the directory (safefs.WalkRootBounded) and each chown
+// and chmod is done through that root on a root-relative name, so an entry swapped for a
+// symlink during the walk cannot move a chown or chmod outside the tree. Directory reads
+// are bounded by FS_IO_TIMEOUT. In dry-run it mutates nothing.
+//
+// An entry whose chown or chmod failed does not stop the walk; failed is the count of such
+// entries. err is the error that stopped the walk itself (a cancelled context).
 func applyDirOwnershipRecursive(ctx context.Context, root *os.Root, display string, uid, gid int, timeout time.Duration, dryRun bool, logger *logging.Logger) (failed int, err error) {
 	if dryRun {
 		logger.Info("DRY RUN: would recursively set ownership %d:%d, 0750 directory perms and 0640 backup file perms on %s", uid, gid, display)

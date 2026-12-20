@@ -15,17 +15,13 @@ var ErrNotRegular = errors.New("not a regular file")
 // Opener is os.OpenFile or a seam standing in for it.
 type Opener func(path string, flag int, perm os.FileMode) (*os.File, error)
 
-// OpenRegular opens path for a directory another host can write to (a network share), and
-// refuses anything that is not a regular file. The final component is opened with
-// O_NOFOLLOW|O_NONBLOCK, so it is never resolved through a symlink (even one that stays
-// inside the directory) and a planted FIFO cannot block the open; the descriptor is then
-// checked with fstat and O_NONBLOCK is cleared again, so reads and writes behave as on an
-// ordinary open. flag is the caller's (O_CREATE and O_EXCL are honoured by the kernel;
-// O_NOFOLLOW and O_NONBLOCK are added here). A refusal is a *os.PathError wrapping
-// ErrNotRegular.
-//
-// The directory part of path is the caller's configuration and is resolved normally; only
-// the final component is the share writer's.
+// OpenRegular opens path, on a directory another host can write to (a network share), and
+// refuses anything that is not a regular file: a refusal is a *os.PathError wrapping
+// ErrNotRegular. The final component is opened with O_NOFOLLOW|O_NONBLOCK, so a symlink is
+// never followed and a planted FIFO cannot block the open; the descriptor is checked with
+// fstat and O_NONBLOCK is cleared again. flag is the caller's (O_CREATE and O_EXCL are
+// honoured; O_NOFOLLOW and O_NONBLOCK are added here). The directory part of path is the
+// caller's configuration and is resolved normally.
 func OpenRegular(path string, flag int, perm os.FileMode) (*os.File, error) {
 	return OpenRegularVia(os.OpenFile, path, flag, perm)
 }
@@ -34,17 +30,7 @@ func OpenRegular(path string, flag int, perm os.FileMode) (*os.File, error) {
 func OpenRegularVia(open Opener, path string, flag int, perm os.FileMode) (*os.File, error) {
 	f, err := open(path, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
 	if err != nil {
-		// A symlink (ELOOP), a FIFO nobody reads (ENXIO) and a directory (EISDIR) fail the
-		// open itself: say what the entry is, not the errno that tells it apart.
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EISDIR) {
-			if fi, lerr := os.Lstat(path); lerr == nil && !fi.Mode().IsRegular() {
-				return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
-			}
-		}
-		return nil, err
-	}
-	if f == nil {
-		return nil, nil
+		return nil, refusalCause(err, path, path)
 	}
 	fi, err := f.Stat()
 	if err != nil {
@@ -71,27 +57,29 @@ func OpenRegularVia(open Opener, path string, flag int, perm os.FileMode) (*os.F
 	return f, nil
 }
 
-// OpenRegularAt is OpenRegular by openat on a directory the caller already holds open:
-// name is a single component of dir, so nothing but the held directory is resolved. path
-// is only used to name the file in errors.
+// refusalCause turns the errno of an open that failed because of what the entry is (a
+// symlink: ELOOP, a FIFO nobody reads: ENXIO, a directory: EISDIR) into ErrNotRegular, once
+// lstat of statPath confirms it; any other failure is returned as it came.
+func refusalCause(err error, path, statPath string) error {
+	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EISDIR) {
+		if fi, lerr := os.Lstat(statPath); lerr == nil && !fi.Mode().IsRegular() {
+			return &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+		}
+	}
+	return err
+}
+
+// OpenRegularAt is OpenRegular by openat on a directory the caller already holds open: name
+// is a single component of dir, so nothing but the held directory is resolved. path only
+// names the file in errors.
 func OpenRegularAt(dir *os.File, name, path string, flag int, perm os.FileMode) (*os.File, error) {
 	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
 		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
 	}
-	return openRegularAt(dir, name, path, flag, perm)
-}
-
-func openRegularAt(dir *os.File, base, path string, flag int, perm os.FileMode) (*os.File, error) {
-	fd, err := syscall.Openat(int(dir.Fd()), base, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
+	fd, err := syscall.Openat(int(dir.Fd()), name, flag|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, uint32(perm.Perm()))
 	if err != nil {
-		// A symlink (ELOOP), a FIFO nobody reads (ENXIO) and a directory (EISDIR) fail the
-		// open itself: say what the entry is, not the errno that tells it apart.
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EISDIR) {
-			if fi, lerr := os.Lstat(filepath.Join(dir.Name(), base)); lerr == nil && !fi.Mode().IsRegular() {
-				return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
-			}
-		}
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		err = refusalCause(&os.PathError{Op: "open", Path: path, Err: err}, path, filepath.Join(dir.Name(), name))
+		return nil, err
 	}
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {

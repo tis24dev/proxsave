@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/tis24dev/proxsave/internal/config"
@@ -233,8 +232,6 @@ func TestPermissionsLinkLoopsStop(t *testing.T) {
 		t.Fatalf("outcome %+v:\n%s", outcome, out)
 	}
 }
-
-var _ = syscall.S_ISUID
 
 // An entry swapped for a symlink that stays inside the root between the directory read and
 // the chmod must not have its target chmodded: the chmod opens the final component without
