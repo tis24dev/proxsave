@@ -328,6 +328,9 @@ func TestOpenRegularWaitsForALease(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenRegular under a lease: %v", err)
 		}
+		if f.Name() != path {
+			t.Fatalf("the file is named %q, want %q", f.Name(), path)
+		}
 		defer func() { _ = f.Close() }()
 		b := make([]byte, 4)
 		if n, _ := f.Read(b); string(b[:n]) != "data" {

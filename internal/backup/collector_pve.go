@@ -1696,7 +1696,7 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 
 			name := entry.Name()
 			fullPath := filepath.Join(item.path, name)
-			if c.shouldExclude(fullPath) || c.isWithinStagingDirAsText(fullPath) {
+			if c.shouldExclude(fullPath) {
 				continue
 			}
 			if entry.IsDir() {

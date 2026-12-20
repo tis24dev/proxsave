@@ -87,7 +87,19 @@ func openWaitingForLease(open Opener, path string, flag int, perm os.FileMode) (
 		}
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	return f, nil
+	defer func() { _ = f.Close() }()
+	return dupNamed(f, path)
+}
+
+// dupNamed returns f's descriptor, duplicated, in a file named path: callers show and
+// store Name(), and f is named after /proc/self/fd.
+func dupNamed(f *os.File, path string) (*os.File, error) {
+	fd, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), syscall.F_DUPFD_CLOEXEC, 0)
+	runtime.KeepAlive(f)
+	if errno != 0 {
+		return nil, &os.PathError{Op: "dup", Path: path, Err: errno}
+	}
+	return os.NewFile(fd, path), nil
 }
 
 // refusalCause turns the errno of an open that failed because of what the entry is (a
