@@ -84,6 +84,28 @@ type Config struct {
 	SendLog   bool              // POST a log tail on non-success backup outcomes
 }
 
+// CentralizedPingClient is the HTTP client of the centralized Reporter. It pings URLs
+// the bot server handed out and POSTs a log tail to them, so it refuses a redirect to
+// another host or from https to http; a redirect inside the same host is followed.
+func CentralizedPingClient() *http.Client {
+	return &http.Client{
+		Timeout: pingTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			first := via[0]
+			if !strings.EqualFold(first.URL.Host, req.URL.Host) {
+				return errors.New("redirect to another host refused")
+			}
+			if strings.EqualFold(first.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("redirect from https to http refused")
+			}
+			return nil
+		},
+	}
+}
+
 // normalizeURL trims surrounding space and any trailing slash so a base URL joins
 // cleanly with a suffix.
 func normalizeURL(u string) string { return strings.TrimRight(strings.TrimSpace(u), "/") }
