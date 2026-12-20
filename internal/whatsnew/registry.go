@@ -340,7 +340,7 @@ var notes = []Note{
 			"This release includes a collection of fixes and corrections.",
 		},
 		Actions: []string{
-			"If cloud retention logs \"Deletion stopped after\", raise RCLONE_TIMEOUT_OPERATION in backup.env to finish in one run",
+			"If cloud retention logs \"Deletion stopped after\", raise RCLONE_TIMEOUT_OPERATION in backup.env within MAX_RUN_DURATION",
 		},
 	},
 }
