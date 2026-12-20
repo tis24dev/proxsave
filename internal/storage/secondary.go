@@ -330,6 +330,10 @@ var secondaryChmod = safefs.Chmod
 // regular file is accepted. A seam so a test can make the open hang like a dead mount.
 var secondaryOpenSource = safefs.OpenRegular
 
+// secondaryStatSource is the fstat of the opened source; a seam so a test can make it hang
+// like a dead mount.
+var secondaryStatSource = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
+
 // copyFile copies a file using Go's io.Copy. modeFailed, when not nil, is told about a
 // copy that was committed without the source mode (the chmod failed). On a FAT-family
 // filesystem the source mode is not mirrored: there are no Unix permissions to set.
@@ -353,9 +357,15 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	if err != nil {
 		return fmt.Errorf("failed to open source file %s: %w", src, err)
 	}
-	sourceInfo, err := sourceFile.Stat()
+	sourceInfo, err := safefs.Run(ctx, "stat", src, to, func() (os.FileInfo, error) {
+		return secondaryStatSource(sourceFile)
+	})
 	if err != nil {
-		_ = sourceFile.Close()
+		if !safefs.IsAbandoned(err) { // an abandoned worker may still use the descriptor
+			_, _ = safefs.Run(ctx, "secondary-close-src", src, to, func() (struct{}, error) {
+				return struct{}{}, sourceFile.Close()
+			})
+		}
 		return fmt.Errorf("failed to stat source file %s: %w", src, err)
 	}
 	defer func() {

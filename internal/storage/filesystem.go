@@ -593,6 +593,9 @@ func (d *FilesystemDetector) SetPermissions(ctx context.Context, path string, ui
 // word, as a candidate of the backup set that was never written.
 var errNameMissing = errors.New("name not in the folder")
 
+// heldChown is the chown of a held file; a seam so a test can make it hang like a dead mount.
+var heldChown = safefs.ChownHeld
+
 // SetPermissionsAt is SetPermissions for a name inside dir, a folder the caller holds open
 // with O_PATH, on a destination another host may write to: the name is held with O_PATH and
 // O_NOFOLLOW under dir, must be a regular file, and the owner and the mode are set on that
@@ -630,7 +633,7 @@ func (d *FilesystemDetector) SetPermissionsAt(ctx context.Context, dir *os.File,
 
 	var failed PermissionsError
 	_, chownErr := safefs.Run(ctx, "setperm-chown", path, d.ioTimeout, func() (struct{}, error) {
-		return struct{}{}, safefs.ChownHeld(f, path, uid, gid)
+		return struct{}{}, heldChown(f, path, uid, gid)
 	})
 	if chownErr != nil {
 		d.logger.Debug("Failed to set ownership for %s (filesystem %s): %v", path, fsTypeLabel(fsInfo), chownErr)

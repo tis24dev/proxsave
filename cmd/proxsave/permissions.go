@@ -121,7 +121,7 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 	// The configured root alone is resolved; symlinks inside it stay unfollowed.
 	// A failure to resolve it is a failure to read it.
 	held, err := safefs.Run(ctx, "resolve", dir, timeout, func() (*heldDir, error) {
-		return resolveHeldDir(dir)
+		return resolveHeld(dir)
 	})
 	if err != nil {
 		switch {
@@ -153,7 +153,7 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 		logger.Debug("Permissions: %s resolves to %s; detecting and walking the resolved directory", dir, held.real)
 	}
 
-	heldPath := procFdPath(held.fd)
+	heldPath := procFdPath(held.fd())
 	fsInfo, err := fsDetector.DetectFilesystem(ctx, heldPath)
 	if err != nil {
 		cause := strings.ReplaceAll(err.Error(), heldPath, dir)

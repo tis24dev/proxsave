@@ -38,6 +38,9 @@ var (
 	}
 )
 
+// resolveHeld is resolveHeldDir; a seam so a test can make the resolution finish late.
+var resolveHeld = resolveHeldDir
+
 // heldOpenat is a seam for the tests that record how each component is opened.
 var heldOpenat = syscall.Openat
 
@@ -46,7 +49,10 @@ var errNotADirectory = errors.New("not a directory")
 
 // heldDir is a configured directory resolved through held descriptors.
 type heldDir struct {
-	fd int
+	// file holds the directory descriptor as an *os.File, so one that nobody closes (the
+	// resolve finished after its timeout and the result was dropped) is closed by its
+	// finalizer instead of leaking.
+	file *os.File
 	// real is the directory's own path as the kernel reports it.
 	real string
 	// leavesShare is true when the path went through a symlink that sits in a directory
@@ -56,7 +62,10 @@ type heldDir struct {
 	leavesShare bool
 }
 
-func (h *heldDir) close() { _ = syscall.Close(h.fd) }
+func (h *heldDir) close() { _ = h.file.Close() }
+
+// fd is the descriptor of the held directory.
+func (h *heldDir) fd() int { return int(h.file.Fd()) }
 
 // procFdPath is the path of a held descriptor: the held directory itself, not a name.
 func procFdPath(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
@@ -152,7 +161,9 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 	if err != nil {
 		return fail(dir, err)
 	}
-	held := &heldDir{fd: cur, real: real}
+	// Every check that can fail runs before the descriptor is wrapped, so it has one owner
+	// at each point: the raw number until here, the *os.File after.
+	leavesShare := false
 	if len(sharedDevs) > 0 {
 		dev, err := dirDevice(cur)
 		if err != nil {
@@ -160,11 +171,11 @@ func resolveHeldDir(dir string) (*heldDir, error) {
 		}
 		for _, d := range sharedDevs {
 			if d != dev {
-				held.leavesShare = true
+				leavesShare = true
 			}
 		}
 	}
-	return held, nil
+	return &heldDir{file: os.NewFile(uintptr(cur), real), real: real, leavesShare: leavesShare}, nil
 }
 
 // openHeldComponent opens name under the held directory cur. A real open for reading goes
