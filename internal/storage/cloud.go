@@ -2492,7 +2492,7 @@ func (c *CloudStorage) deleteBackupInternal(ctx context.Context, backupFile stri
 
 	failedFiles := make([]string, 0)
 	// remove deletes one remote file and reports whether it is gone.
-	remove := func(rel string) bool {
+	remove := func(ctx context.Context, rel string) bool {
 		exists, snapshotReady := c.remoteFileExists(rel)
 		if snapshotReady && !exists {
 			c.logger.Debug("Cloud storage: skipping delete for %s (not present on remote snapshot)", rel)
@@ -2537,15 +2537,18 @@ func (c *CloudStorage) deleteBackupInternal(ctx context.Context, backupFile stri
 
 	dataFailed := false // true if the backup data archive (not just a sidecar) failed to delete
 	for _, rel := range dataNames {
-		if !remove(rel) {
+		if !remove(ctx, rel) {
 			dataFailed = true
 		}
 	}
 	if dataFailed {
 		c.logger.Debug("Cloud storage: keeping the sidecars of %s, the backup was not deleted", filepath.Base(backupFile))
 	} else {
+		var finish context.CancelFunc
+		ctx, finish = c.finishContext(ctx)
+		defer finish()
 		for _, rel := range sidecarNames {
-			remove(rel)
+			remove(ctx, rel)
 		}
 	}
 
@@ -2842,7 +2845,22 @@ func (c *CloudStorage) retentionPassContext(ctx context.Context) (context.Contex
 	if c.config == nil || c.config.RcloneTimeoutOperation <= 0 {
 		return ctx, func() {}
 	}
-	return context.WithTimeoutCause(ctx, time.Duration(c.config.RcloneTimeoutOperation)*time.Second, errRetentionBudget)
+	limit := time.Duration(c.config.RcloneTimeoutOperation) * time.Second
+	return context.WithTimeoutCause(context.WithValue(ctx, retentionRunKey{}, ctx), limit, errRetentionBudget)
+}
+
+// retentionRunKey is where a pass context keeps the context of the run it was made from.
+type retentionRunKey struct{}
+
+// finishContext is for what goes with an archive already deleted, its sidecars and its
+// log: no later pass looks for them, so they are not left when the pass budget ends. One
+// more RCLONE_TIMEOUT_OPERATION covers them; the run's own deadline and cancel still hold.
+func (c *CloudStorage) finishContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	run, ok := ctx.Value(retentionRunKey{}).(context.Context)
+	if !ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(run, time.Duration(c.config.RcloneTimeoutOperation)*time.Second)
 }
 
 // retentionBudgetSpent reports whether ctx is done because the pass budget ran out (and

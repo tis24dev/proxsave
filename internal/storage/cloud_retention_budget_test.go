@@ -208,3 +208,75 @@ func TestCloudRetentionCancelledRunIsStillAnError(t *testing.T) {
 		t.Fatal("a cancel is not the budget")
 	}
 }
+
+// Once an archive is gone its sidecars and its log go too, even when the budget ends in
+// between: no later pass would look for them.
+func TestCloudRetentionBudgetNeverLeavesTheSidecarsOfADeletedArchive(t *testing.T) {
+	e := newBudgetEnv(t, &config.Config{RcloneTimeoutOperation: 1, CloudBatchSize: 100, CloudLogPath: "remote:logs"}, 1, 100*time.Millisecond)
+	e.cs.config.BundleAssociatedFiles = false
+	var listing strings.Builder
+	for _, day := range []string{"20241103", "20241102", "20241101"} {
+		for _, suffix := range []string{"", ".sha256", ".manifest.json", ".metadata"} {
+			fmt.Fprintf(&listing, "4 %s-%s-%s 01:00:00 node-backup-%s-010000.tar.zst%s\n", day[:4], day[4:6], day[6:], day, suffix)
+		}
+	}
+	inner := e.cs.execCommand
+	e.cs.execCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if args[0] == "lsl" {
+			return []byte(listing.String()), nil
+		}
+		if args[0] == "deletefile" && strings.HasSuffix(args[len(args)-1], ".tar.zst") {
+			time.Sleep(750 * time.Millisecond) // the budget ends among the sidecars
+		}
+		return inner(ctx, name, args...)
+	}
+	if _, err := e.cs.ApplyRetention(context.Background(), RetentionConfig{Policy: "simple", MaxBackups: 1}); err != nil {
+		t.Fatal(err)
+	}
+	gone := strings.Join(e.deleted, "\n")
+	for _, want := range []string{".tar.zst.sha256", ".tar.zst.manifest.json", ".tar.zst.metadata", "backup-node-20241101-010000.log"} {
+		if !strings.Contains(gone, want) {
+			t.Errorf("%s of the deleted archive was left behind; deleted:\n%s", want, gone)
+		}
+	}
+	if strings.Contains(gone, "20241102") {
+		t.Errorf("the next archive was started after the budget:\n%s", gone)
+	}
+	if strings.Contains(e.logs.String(), "ot deleted: ") || strings.Contains(e.logs.String(), "left behind") || e.stopLines() != 1 {
+		t.Errorf("unexpected lines:\n%s", e.logs.String())
+	}
+}
+
+// Cancelling the run still stops the sidecars at once.
+func TestCloudRetentionFinishingAnArchiveStopsOnCancel(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	cs := &CloudStorage{config: &config.Config{RcloneTimeoutOperation: 1}}
+	pass, endPass := cs.retentionPassContext(parent)
+	defer endPass()
+	finish, end := cs.finishContext(pass)
+	defer end()
+	cancel()
+	if finish.Err() == nil {
+		t.Fatal("the finishing context outlives the run")
+	}
+}
+
+// An orphan log whose delete the budget ends is postponed, not reported as a failure.
+func TestCloudRetentionOrphanLogEndedByTheBudgetIsNotAFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeoutCause(context.Background(), 50*time.Millisecond, errRetentionBudget)
+	defer cancel()
+	logs := &bytes.Buffer{}
+	logger := logging.New(types.LogLevelInfo, false)
+	logger.SetOutput(logs)
+	res := pruneOrphanLogs(ctx, logger, orphanLogTarget{
+		op: "cloud orphan logs", where: "remote:logs", hostname: "node",
+		list: func(context.Context) ([]string, error) { return []string{"backup-node-20241101-010000.log"}, nil },
+		remove: func(ctx context.Context, _ string) error {
+			<-ctx.Done()
+			return errors.New("signal: terminated")
+		},
+	}, []*types.BackupMetadata{{BackupFile: "node-backup-20241110-010000.tar.zst", Timestamp: time.Date(2024, 11, 10, 1, 0, 0, 0, time.UTC)}}, nil)
+	if res.notDeleted != 1 || strings.Contains(logs.String(), "Log not deleted") {
+		t.Fatalf("notDeleted = %d, log:\n%s", res.notDeleted, logs.String())
+	}
+}

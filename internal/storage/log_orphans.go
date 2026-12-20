@@ -202,7 +202,10 @@ func pruneOrphanLogs(ctx context.Context, logger *logging.Logger, t orphanLogTar
 		default:
 			res.notDeleted++
 			logging.DebugStep(logger, t.op, "failed %s error=%v", name, err)
-			logger.Info("  Log not deleted: %s: %s", name, ErrorCause(err))
+			// A delete ended by the pass budget is only postponed.
+			if !retentionBudgetSpent(ctx) {
+				logger.Info("  Log not deleted: %s: %s", name, ErrorCause(err))
+			}
 		}
 	}
 	logging.DebugStep(logger, t.op, "result deleted=%d not_deleted=%d kept=%d", res.deleted, res.notDeleted, len(keep))
