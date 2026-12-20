@@ -135,9 +135,11 @@ func (o *Orchestrator) exportBackupMetrics(run *backupRunContext, runErr error) 
 // dispatch (after the pre-notification snapshot) surfaces as a warning rather than
 // vanishing to success. Mirrors finalizeDryRunIssueStats / parseFailedBackupLogCounts.
 func (o *Orchestrator) finalizeSuccessIssueStats(stats *BackupStats) {
-	if stats == nil || stats.LogFilePath == "" {
+	if stats == nil {
 		return
 	}
+	// A run log that was never opened still counts: refreshLogIssuesFromFile then takes
+	// the logger's own counters.
 	o.refreshLogIssuesFromFile(stats, false)
 	applyIssueExitCode(stats)
 }
@@ -487,13 +489,10 @@ func (o *Orchestrator) finalizeBackupStats(run *backupRunContext) {
 
 func (o *Orchestrator) finalizeDryRunIssueStats(stats *BackupStats) {
 	if stats.LogFilePath == "" {
-		o.logger.Debug("No log file path specified, error/warning counts will be 0")
-		applyIssueExitCode(stats)
-		o.logger.Debug("Aggregated exit code based on log analysis: %d", stats.ExitCode)
-		return
+		o.logger.Debug("No log file path specified, error/warning counts come from the logger")
+	} else {
+		o.logger.Debug("Parsing log file for error/warning counts: %s", stats.LogFilePath)
 	}
-
-	o.logger.Debug("Parsing log file for error/warning counts: %s", stats.LogFilePath)
 	o.refreshLogIssuesFromFile(stats, false)
 	if stats.ErrorCount > 0 || stats.WarningCount > 0 {
 		o.logger.Debug("Found %d errors and %d warnings in log file", stats.ErrorCount, stats.WarningCount)

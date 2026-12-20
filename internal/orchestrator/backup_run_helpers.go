@@ -78,11 +78,10 @@ func (o *Orchestrator) exportPrometheusBackupMetrics(stats *BackupStats) {
 
 func (o *Orchestrator) parseFailedBackupLogCounts(stats *BackupStats) {
 	if stats.LogFilePath == "" {
-		o.logger.Debug("No log file path specified, error/warning counts will be 0 (failure path)")
-		return
+		o.logger.Debug("No log file path specified, error/warning counts come from the logger (failure path)")
+	} else {
+		o.logger.Debug("Parsing log file for error/warning counts after failure: %s", stats.LogFilePath)
 	}
-
-	o.logger.Debug("Parsing log file for error/warning counts after failure: %s", stats.LogFilePath)
 	o.refreshLogIssuesFromFile(stats, false)
 	if stats.ErrorCount > 0 || stats.WarningCount > 0 {
 		o.logger.Debug("Found %d errors and %d warnings in log file (failure path)", stats.ErrorCount, stats.WarningCount)

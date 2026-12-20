@@ -145,3 +145,57 @@ func TestRunCountsUnchangedWithAGoodLogFile(t *testing.T) {
 		t.Fatalf("after close: errors=%d warnings=%d", stats.ErrorCount, stats.WarningCount)
 	}
 }
+
+// Decision 29 through the three callers that used to return before the read-back when the
+// run log was never opened: the counts and the exit code equal those of a run with a good log.
+func TestRunCountsThroughTheCallersWithoutAnOpenedLog(t *testing.T) {
+	type step func(l *logging.Logger)
+	cases := []struct {
+		name     string
+		log      step
+		run      func(o *Orchestrator, stats *BackupStats)
+		wantExit int
+		wantErr  int
+		wantWarn int
+		wantNot  int
+	}{
+		{"success path, only a failed notification", func(l *logging.Logger) { l.NotifyError("Telegram: failed") },
+			func(o *Orchestrator, s *BackupStats) { o.finalizeSuccessIssueStats(s) }, types.ExitGenericError.Int(), 0, 0, 1},
+		{"success path, a warning", func(l *logging.Logger) { l.Warning("w") },
+			func(o *Orchestrator, s *BackupStats) { o.finalizeSuccessIssueStats(s) }, types.ExitGenericError.Int(), 0, 1, 0},
+		{"success path, an error", func(l *logging.Logger) { l.Error("e") },
+			func(o *Orchestrator, s *BackupStats) { o.finalizeSuccessIssueStats(s) }, types.ExitBackupError.Int(), 1, 0, 0},
+		{"dry run, a warning", func(l *logging.Logger) { l.Warning("w") },
+			func(o *Orchestrator, s *BackupStats) { o.finalizeDryRunIssueStats(s) }, types.ExitGenericError.Int(), 0, 1, 0},
+		{"dry run, an error", func(l *logging.Logger) { l.Error("e") },
+			func(o *Orchestrator, s *BackupStats) { o.finalizeDryRunIssueStats(s) }, types.ExitBackupError.Int(), 1, 0, 0},
+		{"failed run, a warning and an error", func(l *logging.Logger) { l.Warning("w"); l.Error("e") },
+			func(o *Orchestrator, s *BackupStats) { o.parseFailedBackupLogCounts(s) }, types.ExitSuccess.Int(), 1, 1, 0},
+	}
+	for _, tc := range cases {
+		for _, opened := range []bool{false, true} {
+			name := tc.name + " / no log"
+			if opened {
+				name = tc.name + " / good log"
+			}
+			t.Run(name, func(t *testing.T) {
+				l := countsLogger(t)
+				stats := &BackupStats{ExitCode: types.ExitSuccess.Int()}
+				if opened {
+					path := filepath.Join(t.TempDir(), "run.log")
+					if err := l.OpenLogFile(path); err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = l.CloseLogFile() }()
+					stats.LogFilePath = path
+				}
+				tc.log(l)
+				tc.run(&Orchestrator{logger: l}, stats)
+				if stats.ErrorCount != tc.wantErr || stats.WarningCount != tc.wantWarn || stats.NotifyCount != tc.wantNot || stats.ExitCode != tc.wantExit {
+					t.Fatalf("err=%d warn=%d notify=%d exit=%d, want %d %d %d %d", stats.ErrorCount, stats.WarningCount, stats.NotifyCount, stats.ExitCode,
+						tc.wantErr, tc.wantWarn, tc.wantNot, tc.wantExit)
+				}
+			})
+		}
+	}
+}
