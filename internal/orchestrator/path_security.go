@@ -110,17 +110,16 @@ func resolvePathRelativeToBaseWithinRootFS(fsys FS, destRoot, baseDir, candidate
 		return "", err
 	}
 
-	var candidateAbs string
+	// The candidate is a symlink target: its ".." is applied where the path really
+	// is after following the links before it, never textually across one.
 	if filepath.IsAbs(candidate) {
-		candidateAbs, err = normalizeAbsolutePathWithinRoot(lexicalRoot, canonicalRoot, filepath.Clean(candidate))
+		parts, err := absoluteTargetPartsWithinRoot(lexicalRoot, canonicalRoot, candidate)
 		if err != nil {
 			return "", err
 		}
-	} else {
-		candidateAbs = filepath.Clean(filepath.Join(canonicalBaseDir, candidate))
+		return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalRoot, parts, true, maxPathSecuritySymlinkHops, candidate)
 	}
-
-	return resolvePathWithinPreparedRootFS(fsys, lexicalRoot, canonicalRoot, candidateAbs, true, maxPathSecuritySymlinkHops)
+	return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalBaseDir, splitTargetPath(candidate), true, maxPathSecuritySymlinkHops, candidate)
 }
 
 func prepareRootPathsFS(fsys FS, destRoot string) (string, string, error) {
@@ -213,14 +212,55 @@ func resolvePathWithinPreparedRootFS(fsys FS, lexicalRoot, canonicalRoot, candid
 		return canonicalRoot, nil
 	}
 
-	current := canonicalRoot
-	parts := splitRelativePath(rel)
-	for idx, part := range parts {
+	return walkPathWithinRootFS(fsys, lexicalRoot, canonicalRoot, canonicalRoot, splitRelativePath(rel), allowMissingTail, hopsRemaining, candidateAbs)
+}
+
+// walkPathWithinRootFS resolves parts, taken from start, component by component.
+// A symlink is expanded where it stands, so a ".." after it applies to the
+// directory it points to, as the kernel does. Popping above canonicalRoot is a
+// security error (a root of "/" has nothing above it, and the kernel keeps ".."
+// there), and so is a ".." after a component that does not exist.
+func walkPathWithinRootFS(fsys FS, lexicalRoot, canonicalRoot, start string, parts []string, allowMissingTail bool, hopsRemaining int, candidateAbs string) (string, error) {
+	fsys = pathSecurityFS(fsys)
+	rootPrefix := restoreRootPrefix(canonicalRoot)
+	current := start
+	queue := append([]string(nil), parts...)
+	missing := false
+	for len(queue) > 0 {
+		part := queue[0]
+		queue = queue[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if missing {
+				return "", newPathSecurityError("'..' after a missing path component: %s", candidateAbs)
+			}
+			if current == canonicalRoot {
+				if canonicalRoot == string(os.PathSeparator) {
+					continue
+				}
+				return "", newPathSecurityError("resolved path escapes destination: %s", filepath.Dir(current))
+			}
+			current = filepath.Dir(current)
+			continue
+		}
+
 		next := filepath.Join(current, part)
+		// Containment before every Lstat, in this frame, for static analysers.
+		if !strings.HasPrefix(next, rootPrefix) {
+			return "", newPathSecurityError("resolved path escapes destination: %s", next)
+		}
+		if missing {
+			current = next
+			continue
+		}
 		info, err := fsys.Lstat(next)
 		if err != nil {
 			if allowMissingTail && os.IsNotExist(err) {
-				return filepath.Clean(filepath.Join(current, filepath.Join(parts[idx:]...))), nil
+				missing = true
+				current = next
+				continue
 			}
 			return "", wrapPathOperationalError(err, "lstat %s", next)
 		}
@@ -229,44 +269,72 @@ func resolvePathWithinPreparedRootFS(fsys FS, lexicalRoot, canonicalRoot, candid
 			if hopsRemaining <= 0 {
 				return "", newPathSecurityError("too many symlink resolutions for %s", candidateAbs)
 			}
+			hopsRemaining--
 			target, err := fsys.Readlink(next)
 			if err != nil {
 				return "", wrapPathOperationalError(err, "readlink %s", next)
 			}
-
-			var resolvedLink string
 			if filepath.IsAbs(target) {
-				resolvedLink, err = normalizeAbsolutePathWithinRoot(lexicalRoot, canonicalRoot, filepath.Clean(target))
+				targetParts, err := absoluteTargetPartsWithinRoot(lexicalRoot, canonicalRoot, target)
 				if err != nil {
 					return "", err
 				}
+				current = canonicalRoot
+				queue = append(targetParts, queue...)
 			} else {
-				resolvedLink = filepath.Join(current, target)
+				// Relative to the directory that holds the link, which is current.
+				queue = append(splitTargetPath(target), queue...)
 			}
-			resolvedLink = filepath.Clean(resolvedLink)
-
-			if _, ok, err := relativePathWithinRoot(canonicalRoot, resolvedLink); err != nil {
-				return "", fmt.Errorf("cannot compute relative path: %w", err)
-			} else if !ok {
-				return "", newPathSecurityError("resolved path escapes destination: %s", resolvedLink)
-			}
-
-			remainder := filepath.Join(parts[idx+1:]...)
-			if remainder != "" {
-				resolvedLink = filepath.Join(resolvedLink, remainder)
-			}
-
-			return resolvePathWithinPreparedRootFS(fsys, lexicalRoot, canonicalRoot, resolvedLink, allowMissingTail, hopsRemaining-1)
+			continue
 		}
 
-		if !info.IsDir() && idx < len(parts)-1 {
+		if !info.IsDir() && len(queue) > 0 {
 			return "", newPathResolutionError(pathResolutionErrorOperational, nil, "path component is not a directory: %s", next)
 		}
-
 		current = next
 	}
-
+	if current != canonicalRoot && !strings.HasPrefix(current, rootPrefix) {
+		return "", newPathSecurityError("resolved path escapes destination: %s", current)
+	}
 	return current, nil
+}
+
+// splitTargetPath splits a symlink target into the components to walk, dropping
+// the empty and "." ones and keeping every "..".
+func splitTargetPath(target string) []string {
+	var parts []string
+	for _, part := range strings.Split(filepath.ToSlash(target), "/") {
+		if part != "" && part != "." {
+			parts = append(parts, part)
+		}
+	}
+	return parts
+}
+
+// absoluteTargetPartsWithinRoot returns the components of an absolute symlink
+// target that follow the destination root, to be walked from the canonical root.
+// The match is on the target as written, so a ".." before the root's own
+// components is not collapsed into a match.
+func absoluteTargetPartsWithinRoot(lexicalRoot, canonicalRoot, target string) ([]string, error) {
+	parts := splitTargetPath(target)
+	for _, root := range []string{lexicalRoot, canonicalRoot} {
+		if rest, ok := trimRootComponents(parts, splitTargetPath(root)); ok {
+			return rest, nil
+		}
+	}
+	return nil, newPathSecurityError("resolved path escapes destination: %s", filepath.Clean(target))
+}
+
+func trimRootComponents(parts, root []string) ([]string, bool) {
+	if len(parts) < len(root) {
+		return nil, false
+	}
+	for i, comp := range root {
+		if parts[i] != comp {
+			return nil, false
+		}
+	}
+	return parts[len(root):], true
 }
 
 func relativePathWithinRoot(root, candidate string) (string, bool, error) {
