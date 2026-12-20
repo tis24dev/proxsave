@@ -1,9 +1,11 @@
 package safefs
 
 import (
+	"errors"
 	"os"
 	"strconv"
 	"syscall"
+	"time"
 )
 
 // oPath is O_PATH on Linux; the syscall package does not export it. A descriptor opened
@@ -62,6 +64,20 @@ func ChownHeld(f *os.File, path string, uid, gid int) error {
 func ChmodHeld(f *os.File, path string, mode os.FileMode) error {
 	if err := syscall.Chmod(ProcFdPath(f.Fd()), chmodSyscallMode(mode)); err != nil {
 		return &os.PathError{Op: "chmod", Path: path, Err: err}
+	}
+	return nil
+}
+
+// ChtimesHeld sets the access and modification time of the inode f holds, through
+// /proc/self/fd. path only names the file in the error.
+func ChtimesHeld(f *os.File, path string, atime, mtime time.Time) error {
+	err := os.Chtimes(ProcFdPath(f.Fd()), atime, mtime)
+	if err != nil {
+		var pe *os.PathError
+		if errors.As(err, &pe) {
+			err = pe.Err
+		}
+		return &os.PathError{Op: "chtimes", Path: path, Err: err}
 	}
 	return nil
 }

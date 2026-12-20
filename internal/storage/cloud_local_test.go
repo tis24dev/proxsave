@@ -86,6 +86,15 @@ func (f cloudForm) uploadDest(remoteFile string) string {
 	return filepath.Dir(remoteFile) + "/.tmp-<rand>"
 }
 
+// uploadArgv is the argv of that copyto: the local form carries the flags that make
+// rclone try once and leave the time to ProxSave, the remote form has none.
+func (f cloudForm) uploadArgv(src, remoteFile string) string {
+	if !f.local() {
+		return "copyto " + src + " " + remoteFile
+	}
+	return "copyto --retries 1 --low-level-retries 1 --local-no-set-modtime " + src + " " + f.uploadDest(remoteFile)
+}
+
 func (r *argvRecorder) argv() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -224,7 +233,7 @@ func TestCloudLocalFormUploadAndVerification(t *testing.T) {
 				t.Fatalf("Store: %v", err)
 			}
 			requireArgv(t, rec.argv(),
-				"copyto "+archive+" "+form.uploadDest(remoteFile),
+				form.uploadArgv(archive, remoteFile),
 				"lsl "+remoteFile,
 				"lsl "+form.base+" --max-depth 1",
 			)
@@ -340,7 +349,7 @@ func TestCloudLocalFormLogUpload(t *testing.T) {
 			if err := cs.UploadToRemotePath(context.Background(), src, dest, true); err != nil {
 				t.Fatalf("UploadToRemotePath: %v", err)
 			}
-			requireArgv(t, rec.argv(), "copyto "+src+" "+form.uploadDest(dest), "lsl "+dest)
+			requireArgv(t, rec.argv(), form.uploadArgv(src, dest), "lsl "+dest)
 		})
 	}
 }

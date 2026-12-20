@@ -1730,6 +1730,12 @@ func (c *CloudStorage) UploadToRemotePath(ctx context.Context, localFile, remote
 // output in memory over multi-hour uploads that then bloats the error messages
 // built from the captured output.
 func (c *CloudStorage) buildRcloneUploadArgs(localFile, remoteFile string) []string {
+	return c.buildRcloneUploadArgsWith(localFile, remoteFile, nil)
+}
+
+// buildRcloneUploadArgsWith is buildRcloneUploadArgs with last, flags that come after
+// everything configured, so that they win.
+func (c *CloudStorage) buildRcloneUploadArgsWith(localFile, remoteFile string, last []string) []string {
 	args := c.buildRcloneArgs("copyto")
 
 	// Add bandwidth limit if configured
@@ -1741,6 +1747,8 @@ func (c *CloudStorage) buildRcloneUploadArgs(localFile, remoteFile string) []str
 	if c.config.RcloneTransfers > 0 {
 		args = append(args, "--transfers", fmt.Sprintf("%d", c.config.RcloneTransfers))
 	}
+
+	args = append(args, last...)
 
 	// Add source and destination
 	args = append(args, localFile, remoteFile)
@@ -1759,25 +1767,45 @@ func truncateRcloneOutput(out []byte) []byte {
 	return append([]byte("...(truncated)...\n"), out[len(out)-maxTail:]...)
 }
 
+// localUploadFlags go after RCLONE_FLAGS in the local form, so they win. rclone 1.60.1
+// retries a failed transfer under the same name and writes through a symlink the share's
+// writer plants there; with one attempt every retry is ProxSave's own, under a new random
+// name. rclone would also set the time by name, so ProxSave does it through a descriptor.
+var localUploadFlags = []string{"--retries", "1", "--low-level-retries", "1", "--local-no-set-modtime"}
+
+// uploadChtimes is the seam over safefs.ChtimesHeld.
+var uploadChtimes = safefs.ChtimesHeld
+
 // rcloneCopy executes rclone copy command. With CLOUD_REMOTE a local directory every upload
-// goes to a random ".tmp-" name in the destination folder and is renamed over the final name
-// (safefs.Rename, bounded): rclone writes through a symlink planted at the final name, a
-// rename replaces it. The temp is removed when the upload or the rename fails. A real
-// remote gets the argv it always got.
+// goes to a random ".tmp-" name in the destination folder (a new name for every attempt).
+// Once rclone is done the temp is opened without following links, must be a regular file,
+// gets the source's time through the descriptor and is renamed over the final name: rclone
+// writes through a symlink planted at the final name, a rename replaces it. The temp is
+// removed when the upload, the check or the rename fails. A real remote gets the argv it
+// always got.
 func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile string) error {
 	if c.localDir == "" || !path.IsAbs(remoteFile) {
-		return c.runRcloneCopy(ctx, localFile, remoteFile, remoteFile)
+		return c.runRcloneCopy(ctx, localFile, remoteFile, remoteFile, nil)
 	}
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return err
 	}
 	temp := path.Join(path.Dir(remoteFile), ".tmp-"+hex.EncodeToString(rnd[:]))
-	if err := c.runRcloneCopy(ctx, localFile, temp, remoteFile); err != nil {
+	if err := c.runRcloneCopy(ctx, localFile, temp, remoteFile, localUploadFlags); err != nil {
 		c.removeUploadTemp(ctx, temp)
 		return err
 	}
-	if err := safefs.Rename(ctx, temp, remoteFile, c.fsIoTimeout()); err != nil {
+	if err := c.sealUploadTemp(ctx, localFile, temp); err != nil {
+		c.removeUploadTemp(ctx, temp)
+		c.logger.Debug("Cloud Storage: upload - the temp for %s was refused: %v", remoteFile, err)
+		return &rcloneCommandError{
+			msg:   fmt.Sprintf("rclone copy failed: %v", err),
+			short: safefs.SystemErrorText(err),
+			err:   err,
+		}
+	}
+	if err := safefs.Rename(ctx, temp, remoteFile, c.uploadLimit()); err != nil {
 		c.removeUploadTemp(ctx, temp)
 		c.logger.Debug("Cloud Storage: upload - renaming the temp over %s failed: %v", remoteFile, err)
 		return &rcloneCommandError{
@@ -1785,6 +1813,39 @@ func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile str
 			short: safefs.SystemErrorText(err),
 			err:   err,
 		}
+	}
+	return nil
+}
+
+// uploadLimit is the time one upload may take (RCLONE_TIMEOUT_OPERATION, 0 = unbounded):
+// the limit of everything that follows rclone's run, like the run itself.
+func (c *CloudStorage) uploadLimit() time.Duration {
+	return time.Duration(c.config.RcloneTimeoutOperation) * time.Second
+}
+
+// sealUploadTemp opens the temp that rclone wrote without following a link, requires a
+// regular file (cause "not a regular file") and gives it the time of the source through the
+// descriptor. A refused time change is only a DEBUG fact. Every step is bounded by the
+// upload's own limit.
+func (c *CloudStorage) sealUploadTemp(ctx context.Context, localFile, temp string) error {
+	limit := c.uploadLimit()
+	f, err := safefs.Run(ctx, "open", temp, limit, func() (*os.File, error) {
+		return safefs.OpenRegular(temp, os.O_RDONLY, 0)
+	})
+	if err != nil {
+		return err
+	}
+	// A bounded open that was abandoned leaves the descriptor to its finalizer.
+	defer func() { _ = f.Close() }()
+	src, err := safefs.Stat(ctx, localFile, limit)
+	if err != nil {
+		c.logger.Debug("Cloud Storage: upload - the source time of %s is unknown: %v", filepath.Base(localFile), err)
+		return nil
+	}
+	if _, err := safefs.Run(ctx, "chtimes", temp, limit, func() (struct{}, error) {
+		return struct{}{}, uploadChtimes(f, temp, src.ModTime(), src.ModTime())
+	}); err != nil {
+		c.logger.Debug("Cloud Storage: upload - unable to set the time of %s: %v", temp, err)
 	}
 	return nil
 }
@@ -1799,8 +1860,8 @@ func (c *CloudStorage) removeUploadTemp(ctx context.Context, temp string) {
 
 // runRcloneCopy runs one rclone copyto of localFile to target. shown is the name the
 // operator knows the destination by: the target's own name is replaced by it in the output.
-func (c *CloudStorage) runRcloneCopy(ctx context.Context, localFile, target, shown string) error {
-	args := c.buildRcloneUploadArgs(localFile, target)
+func (c *CloudStorage) runRcloneCopy(ctx context.Context, localFile, target, shown string, last []string) error {
+	args := c.buildRcloneUploadArgsWith(localFile, target, last)
 
 	c.logger.Debug("Running: %s", strings.Join(args, " "))
 
