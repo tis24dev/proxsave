@@ -587,10 +587,11 @@ A private identity unlocks every backup encrypted to its matching recipient. Pro
 **Protected against**:
 - Backup media theft (encrypted at rest)
 - Unauthorized access to backup storage
-- Archive tampering (authenticated encryption)
+- Changes to an encrypted archive (authenticated encryption)
 - Network interception (if using rclone with encryption)
 
 **Not protected against**:
+- An archive placed in the storage by someone else: encryption does not prove who made it
 - Compromise of the server during a backup. While a backup runs, the collected files sit unencrypted under `/tmp/proxsave` (see [Plaintext staging](#plaintext-staging)); a root-level compromise in that window sees everything in the clear
 - Private key theft from offline storage
 - Weak passphrase brute-force
