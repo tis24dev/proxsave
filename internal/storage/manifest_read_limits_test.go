@@ -97,8 +97,7 @@ func TestManifestFromBundleReturnsTheLegacyScannerError(t *testing.T) {
 		bundle := filepath.Join(dir, name+"-backup-20260101-000000.tar.zst"+bundleSuffix)
 		writeBundleWithManifest(t, bundle, body)
 		m, err := manifestFromBundle(bundle)
-		var parseErr *backup.ManifestParseError
-		if !errors.As(err, &parseErr) {
+		if _, ok := errors.AsType[*backup.ManifestParseError](err); !ok {
 			t.Fatalf("%s: = %+v, %v; want a ManifestParseError", name, m, err)
 		}
 	}
