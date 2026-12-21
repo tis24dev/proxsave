@@ -405,12 +405,18 @@ func inspectRcloneMetadataManifest(ctx context.Context, remoteMetadataPath, remo
 	}
 
 	var parsed backup.Manifest
-	if err := json.Unmarshal(data, &parsed); err == nil {
+	jsonErr := json.Unmarshal(data, &parsed)
+	if jsonErr == nil {
 		manifest = &parsed
 		if strings.TrimSpace(manifest.ArchivePath) == "" {
 			manifest.ArchivePath = remoteArchivePath
 		}
 		return manifest, nil
+	}
+	// A payload that opens with a brace is JSON, as in backup.LoadManifest: a broken one is
+	// an error and never a legacy file with empty fields.
+	if backup.IsJSONPayload(data) {
+		return nil, backup.NewManifestParseError(fmt.Sprintf("failed to parse manifest as JSON (%v)", jsonErr))
 	}
 
 	// Legacy KEY=VALUE format (best-effort, without archive stat/checksum).

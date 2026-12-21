@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -228,45 +229,84 @@ func LoadManifest(manifestPath string) (*Manifest, error) {
 		return &manifest, nil
 	}
 
+	// A payload that opens with "{" is JSON, and a broken one stays an error: the legacy
+	// KEY=VALUE reader would take a truncated JSON file for a metadata file that names
+	// nobody. Real legacy metadata files start with a KEY=VALUE line or a comment.
+	if IsJSONPayload(data) {
+		return nil, &ManifestParseError{detail: fmt.Sprintf("failed to parse manifest as JSON (%v)", unmarshalErr)}
+	}
+
 	legacyManifest, legacyErr := loadLegacyManifest(manifestPath, data)
 	if legacyErr == nil {
 		return legacyManifest, nil
 	}
 
-	return nil, fmt.Errorf(
+	return nil, &ManifestParseError{detail: fmt.Sprintf(
 		"failed to parse manifest as JSON (%v) and legacy metadata (%v)",
 		unmarshalErr,
 		legacyErr,
-	)
+	)}
 }
 
-// OwnerFromManifestBytes returns both facts a manifest payload records about the
-// machine that wrote the archive: the host it names and the server identity it
-// carries. Both come from THE SAME payload, which is the point of returning them
-// together rather than reading the manifest twice. On a location several hosts share,
-// a hostname taken from one sidecar and an identity taken from another would describe
-// a writer that never existed, and retention would be deciding a deletion on it.
-//
-// Format precedence is exactly LoadManifest's: JSON wins whenever it parses. The
-// KEY=VALUE fallback can only ever yield a hostname, because the pre-Go pipeline had
-// no notion of a server identity and never wrote such a key. Teaching
-// parseLegacyMetadata one would invent a format no archive on disk carries and
-// could only ever fire on a hand-edited file.
-//
-// Either result may be "", independently, and "" always means "the payload does not
-// say". It is never a match.
+// ManifestParseError is a manifest that was read but is neither valid JSON nor a legacy
+// metadata file. Its text is the parser's own detail.
+type ManifestParseError struct{ detail string }
+
+func (e *ManifestParseError) Error() string { return e.detail }
+
+// NewManifestParseError is a manifest payload that was read from somewhere other than a
+// sidecar (an entry of a bundle, say) and could not be parsed; detail is the parser's words.
+func NewManifestParseError(detail string) *ManifestParseError {
+	return &ManifestParseError{detail: detail}
+}
+
+// OwnerFromManifestBytes is OwnerFromManifestBytesStrict for a caller that does not need to
+// tell a payload that names nobody from a broken one: a payload that does not parse names no
+// host.
 func OwnerFromManifestBytes(data []byte) (hostname, serverID string) {
+	hostname, serverID, err := OwnerFromManifestBytesStrict(data)
+	if err != nil {
+		return "", ""
+	}
+	return hostname, serverID
+}
+
+// OwnerFromManifestBytesStrict returns both facts a manifest payload records about the
+// machine that wrote the archive: the host it names and the server identity it carries.
+// Both come from THE SAME payload, which is the point of returning them together rather
+// than reading the manifest twice: on a location several hosts share, a hostname taken
+// from one sidecar and an identity taken from another would describe a writer that never
+// existed, and retention would be deciding a deletion on it.
+//
+// Either result may be "", independently, and "" always means "the payload does not say".
+// It is never a match. The KEY=VALUE legacy form can only yield a hostname, because the
+// pre-Go pipeline never wrote a server identity.
+//
+// The error tells "the payload names nobody" from "the payload is broken". A payload whose first non-space byte is
+// a brace is JSON only, as in LoadManifest: a JSON error is returned (a *ManifestParseError)
+// and the legacy reader is never tried on it.
+func OwnerFromManifestBytesStrict(data []byte) (hostname, serverID string, err error) {
 	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err == nil {
-		return strings.TrimSpace(manifest.Hostname), strings.TrimSpace(manifest.ServerID)
+	jsonErr := json.Unmarshal(data, &manifest)
+	if jsonErr == nil {
+		return strings.TrimSpace(manifest.Hostname), strings.TrimSpace(manifest.ServerID), nil
+	}
+	if IsJSONPayload(data) {
+		return "", "", &ManifestParseError{detail: fmt.Sprintf("failed to parse manifest as JSON (%v)", jsonErr)}
 	}
 
 	var legacy Manifest
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	if err := parseLegacyMetadata(scanner, &legacy); err != nil {
-		return "", ""
+		return "", "", nil
 	}
-	return strings.TrimSpace(legacy.Hostname), ""
+	return strings.TrimSpace(legacy.Hostname), "", nil
+}
+
+// IsJSONPayload reports whether a manifest payload is JSON by its first non-space byte.
+// Real legacy metadata files start with a KEY=VALUE line or a comment, never a brace.
+func IsJSONPayload(data []byte) bool {
+	return bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{"))
 }
 
 // loadLegacyManifest attempts to parse legacy Bash metadata files (KEY=VALUE format).

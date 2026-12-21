@@ -4674,3 +4674,28 @@ func TestResolvePreparedArchivePathNamesAMissingModePlain(t *testing.T) {
 		t.Fatalf("resolvePreparedArchivePath() error = %v; want it to name the plain mode", err)
 	}
 }
+
+// A remote .metadata that opens with a brace is JSON only: truncated, it is an error and the
+// candidate is skipped, never read as a legacy file with empty fields.
+func TestInspectRcloneMetadataManifestBrokenJSONIsAnError(t *testing.T) {
+	tmpDir := t.TempDir()
+	metadataPath := filepath.Join(tmpDir, "broken.metadata")
+	if err := os.WriteFile(metadataPath, []byte(`{"hostname":"other"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	if err := os.WriteFile(filepath.Join(tmpDir, "rclone"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prependPathEnv(t, tmpDir)
+	logger := logging.New(types.LogLevelError, false)
+	logger.SetOutput(io.Discard)
+
+	got, err := inspectRcloneMetadataManifest(context.Background(), "gdrive:b.tar.xz.metadata", "gdrive:b.tar.xz", logger)
+	if got != nil || err == nil || !strings.Contains(err.Error(), "failed to parse manifest as JSON") {
+		t.Fatalf("manifest = %v, err = %v; want a JSON parse error", got, err)
+	}
+	if _, ok := errors.AsType[*backup.ManifestParseError](err); !ok {
+		t.Fatalf("err = %T, want a ManifestParseError", err)
+	}
+}
