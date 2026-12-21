@@ -787,11 +787,17 @@ func ensureGoSymlink(execPath string, bootstrap *logging.BootstrapLogger) {
 		return
 	}
 
-	installEntrypointSymlink(execPath, "/usr/local/bin/proxsave", bootstrap)
+	installEntrypointSymlink(execPath, goEntrypointPath, bootstrap)
 	// The legacy "proxmox-backup" command name is no longer a supported entrypoint:
 	// drop its symlink instead of recreating it. proxsave is the only entrypoint.
-	removeLegacyEntrypoint("/usr/local/bin/proxmox-backup", bootstrap)
+	removeLegacyEntrypoint(filepath.Join(filepath.Dir(goEntrypointPath), "proxmox-backup"), bootstrap)
 }
+
+// goEntrypointPath is the proxsave command symlink ensureGoSymlink maintains, the
+// daemonExecPath the unit and the crontab line invoke; the legacy proxmox-backup symlink
+// sits beside it. A var (not const) so tests can point it at a temp dir: run as root, a
+// test that reached it rewrote the host's own /usr/local/bin/proxsave.
+var goEntrypointPath = daemonExecPath
 
 // removeLegacyEntrypoint deletes the legacy "proxmox-backup" command symlink at
 // dest. It only removes a symlink (the form proxsave always created); a real file

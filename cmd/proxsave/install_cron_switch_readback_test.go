@@ -73,6 +73,11 @@ func TestInstallCronSwitchReadsTheCrontabBack(t *testing.T) {
 			prevGlobals := globalEntrypointDirs
 			globalEntrypointDirs = []string{globals}
 			t.Cleanup(func() { globalEntrypointDirs = prevGlobals })
+			// The cron write runs the real entrypoint step: run as root, it pointed the
+			// host's /usr/local/bin/proxsave at this test's temp dir.
+			prevEntrypoint := goEntrypointPath
+			goEntrypointPath = filepath.Join(globals, "proxsave")
+			t.Cleanup(func() { goEntrypointPath = prevEntrypoint })
 
 			unit := filepath.Join(dir, "proxsave.service")
 			if tc.daemon {
