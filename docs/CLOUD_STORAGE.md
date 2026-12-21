@@ -285,6 +285,9 @@ When `CLOUD_REMOTE` is a local directory, uploads end with `--retries 1
 `RCLONE_FLAGS` enables metadata (`--metadata` or `-M`), ProxSave also appends
 `--metadata=false`. ProxSave retries itself and sets the file time on a best-effort
 basis: when it cannot, the upload still succeeds with the time rclone wrote.
+With a local `CLOUD_REMOTE`, rclone writes to a temporary name that ProxSave then
+renames onto the final file, so `--immutable` in `RCLONE_FLAGS` has nothing to
+compare against: an existing file with the same name is replaced.
 
 This describes the **backup** path. The restore and decrypt cloud scan builds its
 rclone calls separately: it uses `cat` to read manifests and `copyto --progress` to
