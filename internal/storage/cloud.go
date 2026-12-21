@@ -1798,8 +1798,10 @@ var uploadChtimes = safefs.ChtimesHeld
 // goes to a random ".tmp-" name in the destination folder (a new name for every attempt).
 // Once rclone is done the temp is opened without following links, must be a regular file,
 // gets the source's time through the descriptor and is renamed over the final name: rclone
-// writes through a symlink planted at the final name, a rename replaces it. The temp is
-// removed when the upload, the check or the rename fails. A real remote gets the argv it
+// writes through a symlink planted at the final name, a rename replaces it. Right before
+// the rename the name is looked at again and must still be the file that was opened (a
+// swap in between is refused). The temp is removed when the upload, the check or the
+// rename fails. A real remote gets the argv it
 // always got.
 func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile string) error {
 	if c.localDir == "" || !path.IsAbs(remoteFile) {
@@ -1814,9 +1816,18 @@ func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile str
 		c.removeUploadTemp(ctx, temp)
 		return err
 	}
-	if err := c.sealUploadTemp(ctx, localFile, temp); err != nil {
+	sealed, err := c.sealUploadTemp(ctx, localFile, temp)
+	if err != nil {
 		c.removeUploadTemp(ctx, temp)
 		c.logger.Debug("Cloud Storage: upload - the temp for %s was refused: %v", remoteFile, err)
+		return &rcloneCommandError{
+			msg:   fmt.Sprintf("rclone copy failed: %v", err),
+			short: safefs.SystemErrorText(err),
+			err:   err,
+		}
+	}
+	if err := c.requireSealedName(ctx, temp, sealed); err != nil {
+		c.removeUploadTemp(ctx, temp)
 		return &rcloneCommandError{
 			msg:   fmt.Sprintf("rclone copy failed: %v", err),
 			short: safefs.SystemErrorText(err),
@@ -1841,17 +1852,63 @@ func (c *CloudStorage) uploadLimit() time.Duration {
 	return time.Duration(c.config.RcloneTimeoutOperation) * time.Second
 }
 
+// errReplacedBeforePublish is the cause of a temp whose name no longer names the file that
+// was opened and checked: something replaced it before the rename.
+var errReplacedBeforePublish = errors.New("replaced before it was published")
+
+// inodeOf is the device and inode of fi for a DEBUG line, 0/0 when the platform has none.
+func inodeOf(fi os.FileInfo) (dev, ino uint64) {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+		return uint64(st.Dev), uint64(st.Ino)
+	}
+	return 0, 0
+}
+
+// requireSealedName looks at the name of the temp once more, right before the rename, and
+// requires it to still be the file sealUploadTemp opened: a regular file (cause "not a
+// regular file") with the same device and inode (cause "replaced before it was published").
+// The caller removes the name in both refusals.
+func (c *CloudStorage) requireSealedName(ctx context.Context, temp string, sealed os.FileInfo) error {
+	now, err := safefs.Lstat(ctx, temp, c.uploadLimit())
+	if err != nil {
+		c.logger.Debug("Cloud Storage: upload - the name of %s could not be checked before the rename: %v", filepath.Base(temp), err)
+		return err
+	}
+	if !now.Mode().IsRegular() {
+		c.logger.Debug("Cloud Storage: upload - %s is no longer a regular file before the rename (mode %v)", filepath.Base(temp), now.Mode().Type())
+		return &os.PathError{Op: "rename", Path: temp, Err: safefs.ErrNotRegular}
+	}
+	if !os.SameFile(sealed, now) {
+		sd, si := inodeOf(sealed)
+		nd, ni := inodeOf(now)
+		c.logger.Debug("Cloud Storage: upload - %s names inode %d/%d before the rename, the file that was opened is %d/%d",
+			filepath.Base(temp), nd, ni, sd, si)
+		return errReplacedBeforePublish
+	}
+	return nil
+}
+
 // sealUploadTemp opens the temp that rclone wrote without following a link, requires a
 // regular file (cause "not a regular file") and gives it the time of the source through the
 // descriptor. A refused time change is only a DEBUG fact. Every step is bounded by the
-// upload's own limit.
-func (c *CloudStorage) sealUploadTemp(ctx context.Context, localFile, temp string) error {
+// upload's own limit. It returns what the held descriptor is, for the check of the name
+// before the rename.
+func (c *CloudStorage) sealUploadTemp(ctx context.Context, localFile, temp string) (os.FileInfo, error) {
 	limit := c.uploadLimit()
 	f, err := safefs.Run(ctx, "open", temp, limit, func() (*os.File, error) {
 		return safefs.OpenRegular(temp, os.O_RDONLY, 0)
 	})
 	if err != nil {
-		return err
+		return nil, err
+	}
+	held, err := safefs.Run(ctx, "fstat", temp, limit, func() (os.FileInfo, error) {
+		return f.Stat()
+	})
+	if err != nil {
+		if !safefs.IsAbandoned(err) {
+			_ = f.Close()
+		}
+		return nil, err
 	}
 	src, err := safefs.Stat(ctx, localFile, limit)
 	if err != nil {
@@ -1861,13 +1918,13 @@ func (c *CloudStorage) sealUploadTemp(ctx context.Context, localFile, temp strin
 	}); err != nil {
 		c.logger.Debug("Cloud Storage: upload - unable to set the time of %s: %v", temp, err)
 		if safefs.IsAbandoned(err) {
-			return nil // the worker may still use the descriptor: its finalizer closes it
+			return held, nil // the worker may still use the descriptor: its finalizer closes it
 		}
 	}
 	_, _ = safefs.Run(ctx, "close", temp, limit, func() (struct{}, error) {
 		return struct{}{}, f.Close()
 	})
-	return nil
+	return held, nil
 }
 
 // removeUploadTemp removes the temp of a local-form upload, best effort and bounded, even
