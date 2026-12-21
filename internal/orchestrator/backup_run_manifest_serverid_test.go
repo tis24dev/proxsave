@@ -132,7 +132,7 @@ func manifestFromWrittenBundle(t *testing.T, bundlePath, archivePath string) []b
 //	<archive>.metadata       the ONLY file LocalStorage.loadMetadata and
 //	                         manifestOwnerFromLocalArchive open, both through
 //	                         backup.LoadManifest, and the FIRST suffix the cloud path
-//	                         cats, through backup.OwnerFromManifestBytes. Asserted
+//	                         cats, through backup.OwnerFromManifestBytesStrict. Asserted
 //	                         with both readers below, because both consume it.
 //	<archive>.bundle.tar     the shipped BUNDLE_ASSOCIATED_FILES=true default, where
 //	                         the two sidecars above are removed after bundling and
@@ -177,13 +177,13 @@ func TestArchiveManifestCarriesTheRunsServerIdentityIntoEverySidecarRetentionRea
 	if err != nil {
 		t.Fatalf("read the legacy .metadata alias: %v", err)
 	}
-	aliasHost, aliasID := backup.OwnerFromManifestBytes(alias)
+	aliasHost, aliasID, _ := backup.OwnerFromManifestBytesStrict(alias)
 	if aliasID != runServerID || aliasHost != "pve.home.arpa" {
 		t.Errorf("the .metadata alias names writer (%q, %q), want (%q, %q). The cloud backend reads this file first, one rclone cat per archive, so an identity missing here is an identity cloud retention can never see", aliasHost, aliasID, "pve.home.arpa", runServerID)
 	}
 	// The same file, through the OTHER reader. backup.LoadManifest is what
 	// LocalStorage.loadMetadata and manifestOwnerFromLocalArchive both call on this
-	// exact path, and it is a different parser from OwnerFromManifestBytes: it tries
+	// exact path, and it is a different parser from OwnerFromManifestBytesStrict: it tries
 	// JSON first and falls back to the legacy KEY=VALUE form. They cannot diverge on
 	// a JSON payload today, and this assertion is what would say so if they ever did.
 	aliasManifest, err := backup.LoadManifest(artifacts.archivePath + ".metadata")
@@ -198,7 +198,7 @@ func TestArchiveManifestCarriesTheRunsServerIdentityIntoEverySidecarRetentionRea
 	if err != nil {
 		t.Fatalf("createBundle: %v", err)
 	}
-	bundledHost, bundledID := backup.OwnerFromManifestBytes(manifestFromWrittenBundle(t, bundlePath, artifacts.archivePath))
+	bundledHost, bundledID, _ := backup.OwnerFromManifestBytesStrict(manifestFromWrittenBundle(t, bundlePath, artifacts.archivePath))
 	if bundledID != runServerID || bundledHost != "pve.home.arpa" {
 		t.Errorf("the manifest inside the bundle names writer (%q, %q), want (%q, %q). BUNDLE_ASSOCIATED_FILES ships as true, so the sidecars are removed after bundling and this copy is the only manifest a later run has left to read", bundledHost, bundledID, "pve.home.arpa", runServerID)
 	}
@@ -254,7 +254,7 @@ func TestArchiveManifestRecordsNoIdentityWhenTheRunHasNone(t *testing.T) {
 	if strings.Contains(string(data), "server_id") {
 		t.Errorf("a run with no server identity wrote the key anyway:\n%s\nThe field is omitempty precisely so a host that has no identity keeps producing the manifest it always produced", data)
 	}
-	if _, id := backup.OwnerFromManifestBytes(data); id != "" {
+	if _, id, _ := backup.OwnerFromManifestBytesStrict(data); id != "" {
 		t.Errorf("the manifest reads back server identity %q for a run that had none. An absent identity must stay absent: ownership treats two empty identities as \"cannot compare\", never as a match, and an invented one would be a claim on another machine's archives", id)
 	}
 }

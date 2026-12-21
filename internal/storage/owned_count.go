@@ -81,10 +81,7 @@ func attributedListing(ctx context.Context, backend Storage, backups []*types.Ba
 			return nil, id, false
 		}
 		id = retentionIdentity{hostname: b.hostname, aliases: b.hostAliases, serverID: b.serverID}
-		resolve = func(ctx context.Context, listing []*types.BackupMetadata) error {
-			b.resolveRetentionOwners(ctx, listing)
-			return nil
-		}
+		resolve = b.resolveRetentionOwners
 	default:
 		return nil, id, false
 	}

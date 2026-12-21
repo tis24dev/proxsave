@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
@@ -31,7 +30,7 @@ func TestCloudSimpleRetentionDeletesOldestFirst(t *testing.T) {
 			}
 			return nil, nil
 		case "cat":
-			return nil, errors.New("ERROR : object not found")
+			return nil, rcloneExit(3)
 		}
 		return nil, nil
 	}

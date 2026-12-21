@@ -2,6 +2,10 @@ package storage
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -19,13 +23,21 @@ import (
 // the answer is kept in ownerCache and reused, and dropped for the archives the run
 // uploads or deletes.
 //
-// Every failure leaves Hostname empty. backupOwnerHost then falls back to the host
-// token the filename carries ("<host>-backup-<timestamp>"), so an archive whose
-// manifest cannot be read keeps rotating instead of accumulating. An archive whose
-// name carries no parseable token is left alone rather than deleted on a guess, with
-// no exception: a pre-Go "proxmox-backup-*" name attributes through its KEY=VALUE
-// sidecar when one is readable, and is claimed by nobody when none is.
-func (c *CloudStorage) resolveRetentionOwners(ctx context.Context, backups []*types.BackupMetadata) {
+// A manifest that is not there (rclone cat ends with status 3, or prints nothing, or names no
+// host) leaves Hostname empty. backupOwnerHost then falls back to the host token the filename
+// carries ("<host>-backup-<timestamp>"), so an archive without a manifest keeps rotating
+// instead of accumulating; archives the management budget never reached degrade the same
+// way. An archive whose name carries no parseable token is left alone rather than deleted on
+// a guess, with no exception: a pre-Go "proxmox-backup-*" name attributes through its
+// KEY=VALUE sidecar when one is readable, and is claimed by nobody when none is.
+//
+// Every other failure leaves the archive unattributable, and the name does not stand in for
+// it: a manifest that was fetched and does not parse (a payload that opens with a brace and
+// is not valid JSON), a cat that ends with any other status or does not start, and the
+// budget ending during a cat or before an archive was reached. The first such archive, in listing order, is returned as an
+// error and the caller (retention, stats) stops. A cancelled run is not a verdict on the
+// manifest and degrades as before.
+func (c *CloudStorage) resolveRetentionOwners(ctx context.Context, backups []*types.BackupMetadata) error {
 	pending := make([]*types.BackupMetadata, 0, len(backups))
 	for _, b := range backups {
 		// A pre-filled Hostname is no longer a reason to skip: with two fields to
@@ -41,7 +53,7 @@ func (c *CloudStorage) resolveRetentionOwners(ctx context.Context, backups []*ty
 		pending = append(pending, b)
 	}
 	if len(pending) == 0 {
-		return
+		return nil
 	}
 
 	// The run ctx is cancel-only; every archive costs one `rclone cat` and this
@@ -64,15 +76,36 @@ func (c *CloudStorage) resolveRetentionOwners(ctx context.Context, backups []*ty
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, workers)
-	for _, b := range pending {
+	failures := make([]error, len(pending))
+	for i, b := range pending {
 		wg.Go(func() {
+			// An archive the budget ended before its manifest was looked up is as unattributable
+			// as one whose cat was cut short: the name does not stand in for it. A cancelled run
+			// is not a verdict on the manifest and degrades as before.
+			notReached := func() {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					failures[i] = &manifestUnusableError{
+						text: fmt.Sprintf("manifest %s could not be read: %s", filepath.Base(b.BackupFile+remoteManifestSuffixes[0]), rcloneCause("", ctx.Err())),
+						err:  ctx.Err(),
+					}
+				}
+			}
+			if ctx.Err() != nil {
+				notReached()
+				return
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
+				notReached()
 				return
 			}
-			hostname, serverID := c.remoteManifestOwner(ctx, b.BackupFile)
+			hostname, serverID, err := c.remoteManifestOwner(ctx, b.BackupFile)
+			if err != nil {
+				failures[i] = err
+				return
+			}
 			// A read cut short by the management budget is not an answer: it is not
 			// kept, so a later caller reads the manifest again.
 			if ctx.Err() == nil {
@@ -82,6 +115,14 @@ func (c *CloudStorage) resolveRetentionOwners(ctx context.Context, backups []*ty
 		})
 	}
 	wg.Wait()
+	// A manifest that is there and does not parse cannot be attributed, and the file name
+	// does not stand in for it: the first one, in listing order, is returned.
+	for _, err := range failures {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // remoteOwner is what one archive's remote manifest says about its writer.
@@ -132,6 +173,17 @@ func (c *CloudStorage) forgetOwners(backupFiles ...string) {
 // ".manifest.json" is the completion sidecar the verify step also accepts.
 var remoteManifestSuffixes = []string{".metadata", ".manifest.json"}
 
+// rcloneMissingExitCode is the status "rclone cat" ends with for an object or a directory
+// that does not exist (measured with rclone v1.76.1; permission denied and an unreachable
+// remote end with 1).
+const rcloneMissingExitCode = 3
+
+// rcloneManifestMissing reports whether a failed "rclone cat" says the manifest is not there.
+func rcloneManifestMissing(err error) bool {
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	return ok && exitErr.ExitCode() == rcloneMissingExitCode
+}
+
 // remoteManifestOwner reads the archive's manifest off the remote and returns both
 // facts it records about its writer: the host it names and the server identity it
 // carries. Both are empty when nothing can be read. Bundles carry the manifest inside
@@ -143,10 +195,10 @@ var remoteManifestSuffixes = []string{".metadata", ".manifest.json"}
 // .metadata with an identity read from .manifest.json: that would fabricate a writer
 // no single run ever was, and retention would delete on it. Falling through only when
 // a payload names no host preserves exactly the degradation this loop had before.
-func (c *CloudStorage) remoteManifestOwner(ctx context.Context, filename string) (hostname, serverID string) {
+func (c *CloudStorage) remoteManifestOwner(ctx context.Context, filename string) (hostname, serverID string, err error) {
 	rel := strings.TrimSpace(filename)
 	if rel == "" {
-		return "", ""
+		return "", "", nil
 	}
 	for _, suffix := range remoteManifestSuffixes {
 		// Take the binary from buildRcloneArgs like every other call site, rather than
@@ -157,18 +209,38 @@ func (c *CloudStorage) remoteManifestOwner(ctx context.Context, filename string)
 		out, err := c.exec(ctx, args[0], args[1:]...)
 		if err != nil {
 			c.logger.Debug("Cloud storage: cannot read manifest %s%s: %v", rel, suffix, err)
-			continue
+			// A manifest that is not there ends rclone with status 3 ("directory not found"):
+			// try the next suffix, and the file name decides when none exists. A run that was
+			// cancelled is not a verdict on the manifest either. Any other failure (another
+			// status, a process that did not start, the budget ending during the cat) leaves
+			// the archive unattributable, and the name does not stand in for it.
+			if rcloneManifestMissing(err) || errors.Is(ctx.Err(), context.Canceled) {
+				continue
+			}
+			return "", "", &manifestUnusableError{
+				text: fmt.Sprintf("manifest %s could not be read: %s", filepath.Base(rel+suffix), rcloneCause(string(out.transcript()), err)),
+				err:  err,
+			}
 		}
 		// Both manifest forms are accepted here, through the same key precedence the
 		// local and secondary paths reach via backup.LoadManifest. Reading only the
 		// JSON form is how a shared remote root ended up with one host deleting
 		// another host's pre-Go archive together with the KEY=VALUE sidecar that
 		// named its owner.
-		if host, id := backup.OwnerFromManifestBytes(out.stdout); host != "" {
-			return host, id
+		host, id, parseErr := backup.OwnerFromManifestBytesStrict(out.stdout)
+		if parseErr != nil {
+			unusable := unusableManifest(rel+suffix, parseErr)
+			var detail *manifestUnusableError
+			if errors.As(unusable, &detail) && detail.detail != "" {
+				c.logger.Debug("Cloud storage: owner lookup - %s%s: %s", rel, suffix, detail.detail)
+			}
+			return "", "", unusable
+		}
+		if host != "" {
+			return host, id, nil
 		}
 		c.logger.Debug("Cloud storage: manifest %s%s names no host", rel, suffix)
 	}
 	c.logger.Debug("Cloud storage: no readable manifest for %s; retention will not consider it", rel)
-	return "", ""
+	return "", "", nil
 }

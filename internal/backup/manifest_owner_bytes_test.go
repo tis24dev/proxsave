@@ -13,7 +13,7 @@ import (
 	"github.com/tis24dev/proxsave/internal/types"
 )
 
-// TestOwnerFromManifestBytes pins the reader retention attributes through, now that
+// TestOwnerFromManifestBytesStrictNames pins the reader retention attributes through, now that
 // one payload has to yield TWO facts about the machine that wrote an archive. Both
 // must come from the SAME payload: a hostname read from one sidecar merged with a
 // server identity read from another would describe a writer that never existed, and
@@ -23,7 +23,7 @@ import (
 // server identity and never wrote such a key, so that form must never yield one. A
 // parser taught to read a SERVER_ID line would be inventing a format no archive on disk
 // carries, and it could only ever fire on a hand-edited file.
-func TestOwnerFromManifestBytes(t *testing.T) {
+func TestOwnerFromManifestBytesStrictNames(t *testing.T) {
 	const serverID = "1234567890123456"
 
 	tests := []struct {
@@ -89,7 +89,7 @@ func TestOwnerFromManifestBytes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hostname, id := OwnerFromManifestBytes([]byte(tt.data))
+			hostname, id, _ := OwnerFromManifestBytesStrict([]byte(tt.data))
 			if hostname != tt.wantHostname {
 				t.Errorf("hostname = %q, want %q", hostname, tt.wantHostname)
 			}

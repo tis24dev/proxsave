@@ -45,7 +45,7 @@ func TestRemoteManifestHostnameReadsTheManifest(t *testing.T) {
 		return []byte(`{"hostname":"from-manifest","created_at":"2025-01-02T10:00:00Z"}`), nil
 	}
 
-	got, _ := cs.remoteManifestOwner(context.Background(), "server9-backup-20250102-100000.tar.zst")
+	got, _, _ := cs.remoteManifestOwner(context.Background(), "server9-backup-20250102-100000.tar.zst")
 	if got != "from-manifest" {
 		t.Fatalf("hostname = %q, want %q (the manifest must win over the filename token)", got, "from-manifest")
 	}
@@ -64,12 +64,12 @@ func TestRemoteManifestHostnameFallsBackToManifestJSON(t *testing.T) {
 		path := args[len(args)-1]
 		tried = append(tried, path)
 		if strings.HasSuffix(path, ".metadata") {
-			return nil, context.DeadlineExceeded
+			return nil, rcloneExit(3)
 		}
 		return []byte(`{"hostname":"from-json"}`), nil
 	}
 
-	if got, _ := cs.remoteManifestOwner(context.Background(), "a-backup-20250102-100000.tar.zst"); got != "from-json" {
+	if got, _, _ := cs.remoteManifestOwner(context.Background(), "a-backup-20250102-100000.tar.zst"); got != "from-json" {
 		t.Fatalf("hostname = %q, want from-json", got)
 	}
 	if len(tried) != 2 {
@@ -86,7 +86,7 @@ func TestRemoteManifestHostnameUnreadableYieldsEmpty(t *testing.T) {
 		return []byte("not json at all"), nil
 	}
 
-	if got, _ := cs.remoteManifestOwner(context.Background(), "a-backup-20250102-100000.tar.zst"); got != "" {
+	if got, _, _ := cs.remoteManifestOwner(context.Background(), "a-backup-20250102-100000.tar.zst"); got != "" {
 		t.Fatalf("hostname = %q, want empty", got)
 	}
 }

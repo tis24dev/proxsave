@@ -2783,7 +2783,19 @@ func (c *CloudStorage) ApplyRetention(ctx context.Context, config RetentionConfi
 	// Attribute each candidate to its owning host (one manifest read per archive)
 	// and drop everything this host does not own, BEFORE anything is counted toward
 	// the keep limit or selected for deletion.
-	c.resolveRetentionOwners(ctx, backups)
+	if err := c.resolveRetentionOwners(ctx, backups); err != nil {
+		// A manifest that cannot be attributed is not judged on its name: nothing is deleted.
+		c.logger.Debug("Cloud storage - retention: could not read the owners of the backups: %v", err)
+		c.logger.Info("  List failed: %s", ErrorCause(err))
+		return 0, &StorageError{
+			Location:    LocationCloud,
+			Operation:   "apply_retention",
+			Path:        c.remoteLabel(),
+			Err:         err,
+			IsCritical:  false,
+			Recoverable: true,
+		}
+	}
 	scope, err := applyRetentionHostScope("Cloud storage", retentionIdentity{hostname: c.hostname, aliases: c.hostAliases, serverID: c.serverID, thisRunArchive: c.thisRunArchive}, backups, c.logger)
 	if err != nil {
 		// See LocalStorage.ApplyRetention: a host that cannot name itself does not
@@ -3205,7 +3217,10 @@ func (c *CloudStorage) GetStats(ctx context.Context) (stats *StorageStats, err e
 	// Only this host's backups are counted: the listing matches every hostname, and
 	// List reads no manifest, so the owners are looked up as retention looks them up
 	// (one rclone cat per archive, under the management budget).
-	c.resolveRetentionOwners(ctx, backups)
+	if err := c.resolveRetentionOwners(ctx, backups); err != nil {
+		c.logger.Debug("Cloud storage - stats unavailable, the owners of the backups were not read: %v", err)
+		return nil, err
+	}
 	stats = ownedStorageStats(backups, retentionIdentity{hostname: c.hostname, aliases: c.hostAliases, serverID: c.serverID})
 	stats.FilesystemType = FilesystemType("rclone-" + c.backendLabel())
 	logging.DebugStep(c.logger, "cloud stats", "backups=%d of %d listed, size=%s", stats.TotalBackups, stats.ListedBackups, utils.FormatBytes(stats.TotalSize))

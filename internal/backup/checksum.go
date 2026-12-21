@@ -260,17 +260,6 @@ func NewManifestParseError(detail string) *ManifestParseError {
 	return &ManifestParseError{detail: detail}
 }
 
-// OwnerFromManifestBytes is OwnerFromManifestBytesStrict for a caller that does not need to
-// tell a payload that names nobody from a broken one: a payload that does not parse names no
-// host.
-func OwnerFromManifestBytes(data []byte) (hostname, serverID string) {
-	hostname, serverID, err := OwnerFromManifestBytesStrict(data)
-	if err != nil {
-		return "", ""
-	}
-	return hostname, serverID
-}
-
 // OwnerFromManifestBytesStrict returns both facts a manifest payload records about the
 // machine that wrote the archive: the host it names and the server identity it carries.
 // Both come from THE SAME payload, which is the point of returning them together rather

@@ -160,8 +160,5 @@ func TestOwnerFromManifestBytesStrict(t *testing.T) {
 		if _, ok := errors.AsType[*ManifestParseError](err); !ok || host != "" || id != "" {
 			t.Fatalf("%q = %q %q %v; want a ManifestParseError", payload, host, id, err)
 		}
-		if h, _ := OwnerFromManifestBytes([]byte(payload)); h != "" {
-			t.Fatalf("OwnerFromManifestBytes(%q) = %q, want empty", payload, h)
-		}
 	}
 }
