@@ -294,7 +294,14 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 			if !strings.HasSuffix(match, ".bundle.tar") {
 				// This is a standalone file, check if bundle exists
 				bundlePath := match + ".bundle.tar"
-				if _, err := safefs.Stat(ctx, bundlePath, timeout); err == nil {
+				_, err := safefs.Stat(ctx, bundlePath, timeout)
+				if safefs.IsAbandoned(err) {
+					// The same bound as the archive stat above: the listing stops here.
+					l.reads.note(err)
+					l.reads.noteListing(err)
+					return nil, err
+				}
+				if err == nil {
 					// Bundle exists, skip the standalone file
 					l.logger.Debug("Skipping standalone file %s (bundle exists at %s)",
 						filepath.Base(match), filepath.Base(bundlePath))

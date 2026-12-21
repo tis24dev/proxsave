@@ -637,7 +637,12 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 			if !strings.HasSuffix(match, ".bundle.tar") {
 				// This is a standalone file, check if bundle exists
 				bundlePath := match + ".bundle.tar"
-				if _, err := safefs.Stat(ctx, bundlePath, timeout); err == nil {
+				_, err := safefs.Stat(ctx, bundlePath, timeout)
+				if safefs.IsAbandoned(err) {
+					s.reads.noteListing(err)
+					return nil, err
+				}
+				if err == nil {
 					// Bundle exists, skip the standalone file
 					s.logger.Debug("Skipping standalone file %s (bundle exists at %s)",
 						filepath.Base(match), filepath.Base(bundlePath))

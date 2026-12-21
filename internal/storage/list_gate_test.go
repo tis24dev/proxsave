@@ -198,3 +198,53 @@ func TestListingGateIsCheckedBeforeAnyDirectoryRead(t *testing.T) {
 		})
 	}
 }
+
+// A hung stat of the bundle that may sit beside an archive is abandoned like the archive's
+// own: the first listing returns that error, the next ones return it at once and do not
+// stat the bundle again.
+func TestListDoesNotRepeatAnAbandonedBundleStat(t *testing.T) {
+	for _, name := range []string{"local", "secondary"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantArchives(t, dir, 3, false)
+			l, err := NewLocalStorage(&config.Config{BackupPath: dir, FsIoTimeoutSeconds: 1, BundleAssociatedFiles: true}, newTestLogger(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewSecondaryStorage(&config.Config{SecondaryPath: dir, FsIoTimeoutSeconds: 1, BundleAssociatedFiles: true}, newTestLogger(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			list := map[string]listFunc{"local": l.List, "secondary": s.List}[name]
+
+			var bundles atomic.Int32
+			release := make(chan struct{})
+			restore := safefs.SetOsStatForTest(func(p string) (os.FileInfo, error) {
+				if strings.HasSuffix(p, ".bundle.tar") {
+					bundles.Add(1)
+					<-release
+				}
+				return os.Stat(p)
+			})
+			t.Cleanup(func() { close(release); time.Sleep(50 * time.Millisecond); restore() })
+
+			_, first := list(context.Background())
+			if first == nil || !errors.Is(first, safefs.ErrTimeout) {
+				t.Fatalf("first list err = %v, want the abandoned bundle stat", first)
+			}
+			for i := 2; i <= 3; i++ {
+				start := time.Now()
+				_, err := list(context.Background())
+				if err == nil || err.Error() != first.Error() {
+					t.Fatalf("list %d err = %v, want the first one: %v", i, err, first)
+				}
+				if took := time.Since(start); took > 500*time.Millisecond {
+					t.Fatalf("list %d took %s, want an immediate return", i, took)
+				}
+			}
+			if got := bundles.Load(); got != 1 {
+				t.Fatalf("%d bundle stats hung, want 1", got)
+			}
+		})
+	}
+}
