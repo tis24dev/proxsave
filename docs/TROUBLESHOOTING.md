@@ -719,7 +719,7 @@ COMPRESSION_LEVEL=3
 
 **Symptoms**: under `Applying retention policy...` the run prints `  Named <name>, not rotated: <N> backups`, then the warning above. The location can keep growing past `MAX_LOCAL_BACKUPS` / `MAX_SECONDARY_BACKUPS` / `MAX_CLOUD_BACKUPS`.
 
-**Cause**: retention deletes only this host's archives. An archive is this host's when its name (the `hostname` in its manifest, or the host token of its filename, `<host>-backup-<timestamp>`, when no manifest can be read) is a name this host answers to (`hostname`, and the name it stamps into what it writes, usually `hostname -f`), or when it records this host's **server identity**, whatever name it carries. The archives in this warning carry this host's short name under another spelling and do not record its server identity, so retention leaves them alone. Two reasons:
+**Cause**: retention deletes only this host's archives. An archive is this host's when its name (the `hostname` in its manifest, or the host token of its filename, `<host>-backup-<timestamp>`, when the archive has no manifest or its manifest names no host) is a name this host answers to (`hostname`, and the name it stamps into what it writes, usually `hostname -f`), or when it records this host's **server identity**, whatever name it carries. The archives in this warning carry this host's short name under another spelling and do not record its server identity, so retention leaves them alone. Two reasons:
 
 1. **They belong to a second machine** with the same short name, writing to the same location. Nothing needs doing.
 2. **They are this machine's own work**, written before archives recorded the server identity, under a name this host no longer resolves.
@@ -804,6 +804,16 @@ grep -E "not rotated|Backups: [0-9]+, limit|Backups deleted" \
   "$(ls -t /opt/proxsave/log/backup-*.log | head -1)"
 ```
 No `not rotated` line is left, and the run reports `  Backups: N, limit: M` and `Yes Backups deleted: K` with a `K` that matches what you expect.
+
+---
+
+#### Retention deleted nothing: `List failed: manifest <name> could not be read`
+
+**Symptoms**: under `Applying retention policy...` the run prints `  List failed: manifest <name> could not be read: <cause>` or `  List failed: manifest <name> could not be parsed`. Nothing is deleted on that location, and it keeps growing past `MAX_LOCAL_BACKUPS` / `MAX_SECONDARY_BACKUPS` / `MAX_CLOUD_BACKUPS` until the manifest is usable again.
+
+**Cause**: retention deletes only this host's archives, and it learns who owns an archive from its manifest. A manifest that exists but cannot be read (permissions, an I/O error, a read that ran out of time) or does not parse is not replaced by the filename, because a wrong owner can delete another host's backup. The first such manifest stops retention on that location for the whole run.
+
+**Fix**: restore root's read access to `<name>`, or the storage it lives on. If its content is damaged, take the archive and its sidecars out of the location and handle them by hand. Rotation resumes on the next run.
 
 ---
 
