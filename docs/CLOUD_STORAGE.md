@@ -288,6 +288,10 @@ basis: when it cannot, the upload still succeeds with the time rclone wrote.
 With a local `CLOUD_REMOTE`, rclone writes to a temporary name that ProxSave then
 renames onto the final file, so `--immutable` in `RCLONE_FLAGS` has nothing to
 compare against: an existing file with the same name is replaced.
+Right before the rename ProxSave checks that the temporary name is still the file
+rclone wrote; anything else that can write the same folder could still swap it in the
+instant between that check and the rename, so a local `CLOUD_REMOTE` should be a
+folder that only this host writes.
 
 This describes the **backup** path. The restore and decrypt cloud scan builds its
 rclone calls separately: it uses `cat` to read manifests and `copyto --progress` to
