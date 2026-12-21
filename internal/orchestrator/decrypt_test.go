@@ -4585,9 +4585,9 @@ func TestInspectRcloneMetadataManifestIgnoresRcloneNoiseOnStderr(t *testing.T) {
 	}
 
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\n"+
-		"echo '2026/09/05 19:53:22 NOTICE: Config file \"/root/.config/rclone/rclone.conf\" not found - using defaults' >&2\n"+
-		"cat %q\n", metadataPath)
+	script := "#!/bin/sh\n" +
+		"echo '2026/09/05 19:53:22 NOTICE: Config file \"/root/.config/rclone/rclone.conf\" not found - using defaults' >&2\n" +
+		"cat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}

@@ -52,7 +52,7 @@ func TestInspectRcloneMetadataManifestKeepsAManifestAtTheCap(t *testing.T) {
 	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fakeRclone(t, "cat "+file)
+	fakeRclone(t, "cat "+shellQuote(file))
 	logger := logging.New(types.LogLevelError, false)
 	logger.SetOutput(io.Discard)
 	m, err := inspectRcloneMetadataManifest(context.Background(), "remote:x.metadata", "remote:x.tar.zst", logger)
