@@ -159,7 +159,7 @@ func applyPermissionsOnDir(ctx context.Context, logger *logging.Logger, fsDetect
 
 	heldPath := safefs.ProcFdPath(uintptr(held.Fd()))
 	fsInfo, err := fsDetector.DetectFilesystem(ctx, heldPath)
-	runtime.KeepAlive(held) // heldPath holds a bare number: held stays open until the detection is done
+	runtime.KeepAlive(held) // heldPath holds a bare number: held stays open until DetectFilesystem returns; a probe it abandoned has already resolved the number when its open started
 	if err != nil {
 		cause := strings.ReplaceAll(err.Error(), heldPath, dir)
 		if errors.Is(err, safefs.ErrTimeout) {
