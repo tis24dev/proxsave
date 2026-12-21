@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -64,7 +65,19 @@ func TestInstallCronSwitchReadsTheCrontabBack(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(systemctl), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin:/bin")
+			// PATH holds only this test's dir: the entrypoint cleanup scans every PATH
+			// directory for proxsave/proxmox-backup symlinks, so /usr/bin on PATH let a run
+			// as root remove the host's own. The fakes need cat and printf: linked in here.
+			for _, tool := range []string{"cat", "printf"} {
+				real, err := exec.LookPath(tool)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(real, filepath.Join(bin, tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", bin)
 
 			globals := filepath.Join(dir, "global")
 			if err := os.MkdirAll(globals, 0o755); err != nil {
