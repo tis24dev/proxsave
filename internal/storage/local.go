@@ -244,13 +244,18 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 			return globBackupNames(l.basePath, pattern)
 		})
 		if err != nil {
-			return nil, &StorageError{
+			listErr := &StorageError{
 				Location:   LocationPrimary,
 				Operation:  "list",
 				Path:       l.basePath,
 				Err:        err,
 				IsCritical: true,
 			}
+			// An abandoned glob parks a worker like an abandoned stat: not run again.
+			if safefs.IsAbandoned(err) {
+				l.reads.noteListing(listErr)
+			}
+			return nil, listErr
 		}
 		for _, match := range patternMatches {
 			if _, ok := seen[match]; ok {
@@ -314,6 +319,13 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 
 		// Parse metadata if available
 		metadata, err := l.loadMetadata(ctx, match)
+		if err != nil {
+			// A stat of the listing abandoned inside the metadata load is not an unusable
+			// manifest: it stops the listing and leaves the manifest gate as it was.
+			if stopped := l.reads.listingStopped(); stopped != nil {
+				return nil, stopped
+			}
+		}
 		if errors.Is(err, errReadsStopped) {
 			// Not inspected is not "no metadata": a filename and an mtime must not stand
 			// in for a manifest this run chose not to read, or retention judges on them.
@@ -346,12 +358,21 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 			if stat, statErr := safefs.Stat(ctx, match, timeout); statErr == nil {
 				metadata.Timestamp = stat.ModTime()
 				metadata.Size = stat.Size()
+			} else if safefs.IsAbandoned(statErr) {
+				// Same bound as the archive stat above: the listing stops here.
+				l.reads.noteListing(statErr)
+				return nil, statErr
 			} else {
 				l.logger.Debug("Failed to stat %s after metadata load failure: %v", match, statErr)
 			}
 		}
 
-		metadata.Verified = backupHasCompletionSidecar(ctx, match, timeout)
+		verified, sidecarErr := backupHasCompletionSidecar(ctx, match, timeout)
+		if sidecarErr != nil {
+			l.reads.noteListing(sidecarErr)
+			return nil, sidecarErr
+		}
+		metadata.Verified = verified
 		backups = append(backups, metadata)
 	}
 
@@ -381,7 +402,9 @@ func (l *LocalStorage) loadMetadata(ctx context.Context, backupFile string) (*ty
 		metadata, err := safefs.Run(ctx, "local-bundle-meta", backupFile, timeout, func() (*types.BackupMetadata, error) {
 			return l.loadMetadataFromBundle(ctx, backupFile)
 		})
-		l.reads.note(err)
+		if l.reads.listingStopped() == nil {
+			l.reads.note(err)
+		}
 		return metadata, err
 	}
 
@@ -415,7 +438,13 @@ func (l *LocalStorage) loadMetadata(ctx context.Context, backupFile string) (*ty
 	}
 
 	if metadata.Timestamp.IsZero() || metadata.Size == 0 {
-		if stat, statErr := safefs.Stat(ctx, backupFile, timeout); statErr == nil {
+		stat, statErr := safefs.Stat(ctx, backupFile, timeout)
+		if safefs.IsAbandoned(statErr) {
+			// A stat of the listing, not a manifest read: the manifest gate stays open.
+			l.reads.noteListing(statErr)
+			return nil, statErr
+		}
+		if statErr == nil {
 			if metadata.Timestamp.IsZero() {
 				metadata.Timestamp = stat.ModTime()
 			}
@@ -458,7 +487,13 @@ func (l *LocalStorage) loadMetadataFromBundle(ctx context.Context, bundlePath st
 	// safefs abandons the worker rather than joining it, so a bare os.Stat on a stale
 	// mount would leave a goroutine pinned on it for the process lifetime.
 	if metadata.Timestamp.IsZero() || metadata.Size == 0 {
-		if stat, statErr := safefs.Stat(ctx, bundlePath, fsIoTimeout(l.config)); statErr == nil {
+		stat, statErr := safefs.Stat(ctx, bundlePath, fsIoTimeout(l.config))
+		if safefs.IsAbandoned(statErr) {
+			// A stat of the listing, not a manifest read: the manifest gate stays open.
+			l.reads.noteListing(statErr)
+			return nil, statErr
+		}
+		if statErr == nil {
 			if metadata.Timestamp.IsZero() {
 				metadata.Timestamp = stat.ModTime()
 			}

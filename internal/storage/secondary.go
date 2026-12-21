@@ -574,7 +574,7 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 		})
 		if err != nil {
 			s.logger.Debug("Secondary Storage: listing - failed: %v", err)
-			return nil, &StorageError{
+			listErr := &StorageError{
 				Location:    LocationSecondary,
 				Operation:   "list",
 				Path:        s.basePath,
@@ -582,6 +582,11 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 				IsCritical:  false,
 				Recoverable: true,
 			}
+			// An abandoned glob parks a worker like an abandoned stat: not run again.
+			if safefs.IsAbandoned(err) {
+				s.reads.noteListing(listErr)
+			}
+			return nil, listErr
 		}
 		for _, match := range patternMatches {
 			if _, ok := seen[match]; ok {
@@ -675,6 +680,12 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 			continue
 		}
 
+		verified, sidecarErr := backupHasCompletionSidecar(ctx, match, timeout)
+		if sidecarErr != nil {
+			s.reads.noteListing(sidecarErr)
+			return nil, sidecarErr
+		}
+
 		backups = append(backups, &types.BackupMetadata{
 			BackupFile: match,
 			Timestamp:  stat.ModTime(),
@@ -685,7 +696,7 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 			// GetStats, neither of which needs an owner, and the secondary location is
 			// typically the slowest one (a NAS mount). ApplyRetention fills it in for
 			// the entries it is about to judge, the same way the cloud backend does.
-			Verified: backupHasCompletionSidecar(ctx, match, timeout),
+			Verified: verified,
 		})
 	}
 
@@ -703,6 +714,7 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 				// same way the per-archive loop above does, instead of reporting
 				// a stopped location and handing retention an empty list.
 				if safefs.IsAbandoned(statErr) {
+					s.reads.noteListing(statErr)
 					return nil, statErr
 				}
 				located = false
