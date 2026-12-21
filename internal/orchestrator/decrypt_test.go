@@ -2289,7 +2289,7 @@ func TestInspectRcloneBundleManifest_TarReadErrorInLoop(t *testing.T) {
 
 	// Create fake rclone that cats the truncated bundle
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", bundlePath)
+	script := "#!/bin/sh\ncat " + shellQuote(bundlePath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2336,7 +2336,7 @@ func TestInspectRcloneBundleManifest_UnmarshalError(t *testing.T) {
 
 	// Create fake rclone that cats the bundle
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", bundlePath)
+	script := "#!/bin/sh\ncat " + shellQuote(bundlePath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2391,7 +2391,7 @@ func TestInspectRcloneBundleManifest_ValidManifest(t *testing.T) {
 
 	// Create fake rclone that cats the bundle
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", bundlePath)
+	script := "#!/bin/sh\ncat " + shellQuote(bundlePath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2428,7 +2428,7 @@ func TestInspectRcloneMetadataManifest_EmptyData(t *testing.T) {
 
 	// Create fake rclone that cats the empty file
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2465,7 +2465,7 @@ func TestInspectRcloneMetadataManifest_LegacyPlainEncryption(t *testing.T) {
 	}
 
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2512,7 +2512,7 @@ func TestInspectRcloneMetadataManifest_LegacyWithComments(t *testing.T) {
 	}
 
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2554,7 +2554,7 @@ func TestInspectRcloneMetadataManifest_LegacyIncludesTargetsAndVersions(t *testi
 	}
 
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -4683,7 +4683,7 @@ func TestInspectRcloneMetadataManifestBrokenJSONIsAnError(t *testing.T) {
 	if err := os.WriteFile(metadataPath, []byte(`{"hostname":"other"`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(filepath.Join(tmpDir, "rclone"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
