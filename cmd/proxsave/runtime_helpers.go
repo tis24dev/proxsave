@@ -919,9 +919,9 @@ func migrateLegacyCronEntries(ctx context.Context, baseDir, execPath string, boo
 
 	newCommandToken := goEntrypointPath
 	if _, err := os.Stat(newCommandToken); err != nil {
-		// proxsave symlink missing: fall back to the known Go binary (execPath),
-		// not the legacy proxmox-backup symlink beside it — that path may resolve to an unrelated
-		// PBS binary and we must never schedule that as root in cron.
+		// proxsave symlink missing: fall back to the known Go binary (execPath), not the
+		// legacy proxmox-backup symlink beside it: that path may resolve to an unrelated PBS
+		// binary and we must never schedule that as root in cron.
 		fallback := strings.TrimSpace(execPath)
 		if fallback == "" {
 			logBootstrapWarning(bootstrap, "Unable to locate Go binary for cron migration")

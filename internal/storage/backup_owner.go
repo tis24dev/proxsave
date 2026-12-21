@@ -935,13 +935,14 @@ func manifestFromBundle(bundlePath string) (*backup.Manifest, error) {
 		// The same rule as a sidecar (backup.LoadManifest): a payload that opens with a brace is
 		// JSON, and a broken one is an error; any other payload (empty, blanks, NUL bytes, a
 		// KEY=VALUE legacy file) is read as the legacy form, and one that names nobody is a
-		// manifest that says nothing, which leaves the name to decide.
+		// manifest that says nothing, which leaves the name to decide. A legacy form the scanner
+		// cannot read (a line past its buffer) is an error, like a broken JSON one.
 		if backup.IsJSONPayload(data) {
 			return nil, backup.NewManifestParseError(fmt.Sprintf("parse manifest from bundle %s: %v", filepath.Base(bundlePath), decodeErr))
 		}
 		host, _, ownerErr := backup.OwnerFromManifestBytesStrict(data)
 		if ownerErr != nil {
-			return nil, ownerErr
+			return nil, backup.NewManifestParseError(fmt.Sprintf("parse manifest from bundle %s: %v", filepath.Base(bundlePath), ownerErr))
 		}
 		return &backup.Manifest{Hostname: host}, nil
 	}
