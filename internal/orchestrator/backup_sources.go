@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/tis24dev/proxsave/internal/config"
 	"github.com/tis24dev/proxsave/internal/logging"
 	"github.com/tis24dev/proxsave/internal/safeexec"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"github.com/tis24dev/proxsave/internal/storage"
 )
 
@@ -416,7 +418,13 @@ func discoverRcloneBackups(ctx context.Context, cfg *config.Config, remotePath s
 
 // discoverBackupCandidates scans a local or mounted directory for backup
 // candidates (bundle or raw triplet: archive + metadata + checksum).
-func discoverBackupCandidates(logger *logging.Logger, root string) (candidates []*backupCandidate, err error) {
+func discoverBackupCandidates(logger *logging.Logger, root string) ([]*backupCandidate, error) {
+	return discoverBackupCandidatesWithin(logger, root, 0)
+}
+
+// discoverBackupCandidatesWithin is discoverBackupCandidates with the opens of the listed
+// bundles bounded by timeout (FS_IO_TIMEOUT).
+func discoverBackupCandidatesWithin(logger *logging.Logger, root string, timeout time.Duration) (candidates []*backupCandidate, err error) {
 	done := logging.DebugStart(logger, "discover backup candidates", "root=%s", root)
 	defer func() { done(err) }()
 	entries, err := restoreFS.ReadDir(root)
@@ -451,7 +459,7 @@ func discoverBackupCandidates(logger *logging.Logger, root string) (candidates [
 		case strings.HasSuffix(name, ".bundle.tar"):
 			bundleSeen++
 			logging.DebugStep(logger, "discover backup candidates", "inspect bundle manifest: %s", name)
-			manifest, err := inspectBundleManifest(fullPath)
+			manifest, err := inspectBundleManifestWithin(fullPath, timeout)
 			if err != nil {
 				bundleManifestErrors++
 				logWarning(logger, "Skipping bundle %s: %v", name, err)
@@ -586,7 +594,8 @@ func readBoundedChecksumLine(reader io.Reader) ([]byte, bool, error) {
 }
 
 func parseLocalChecksumFile(checksumPath string) (checksum string, err error) {
-	file, err := restoreFS.Open(checksumPath)
+	// On a share another host writes to: regular files only, never a blocking open.
+	file, err := safefs.OpenRegularVia(restoreFS.OpenFile, checksumPath, os.O_RDONLY, 0)
 	if err != nil {
 		return "", fmt.Errorf("read checksum file %s: %w", checksumPath, err)
 	}

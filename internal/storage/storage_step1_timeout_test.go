@@ -56,19 +56,33 @@ func TestSecondaryDetectFilesystemTimeoutNonCritical(t *testing.T) {
 	}
 }
 
-// copyFile bounds its leaf ops: a source on a wedged mount (FIFO with no writer)
-// makes the bounded Open time out instead of hanging.
+// copyFile bounds its leaf ops: a source on a wedged mount (an open that never returns)
+// makes the bounded open time out instead of hanging.
 func TestSecondaryCopyFileLeafOpenTimeout(t *testing.T) {
 	dir := t.TempDir()
-	fifo := filepath.Join(dir, "src.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Skipf("mkfifo unsupported: %v", err)
+	src := filepath.Join(dir, "src")
+	if err := os.WriteFile(src, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	park := make(chan struct{})
+	finished := make(chan struct{})
+	prev := secondaryOpenSource
+	// Release the abandoned worker and wait for it before restoring the seam, so its
+	// read of the seam happens before the restore.
 	t.Cleanup(func() {
-		if w, e := os.OpenFile(fifo, os.O_WRONLY, 0); e == nil {
-			_ = w.Close()
+		close(park)
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Error("timed out waiting for the abandoned open worker")
 		}
+		secondaryOpenSource = prev
 	})
+	secondaryOpenSource = func(string, int, os.FileMode) (*os.File, error) {
+		<-park
+		close(finished)
+		return nil, errors.New("released")
+	}
 
 	cfg := &config.Config{SecondaryEnabled: true, SecondaryPath: dir, FsIoTimeoutSeconds: 1}
 	s, err := NewSecondaryStorage(cfg, newTestLogger(), "")
@@ -77,7 +91,7 @@ func TestSecondaryCopyFileLeafOpenTimeout(t *testing.T) {
 	}
 
 	done := make(chan error, 1)
-	go func() { done <- s.copyFile(t.Context(), fifo, filepath.Join(dir, "dst"), nil) }()
+	go func() { done <- s.copyFile(t.Context(), src, filepath.Join(dir, "dst"), nil) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, safefs.ErrTimeout) {
@@ -88,6 +102,65 @@ func TestSecondaryCopyFileLeafOpenTimeout(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "dst")); !os.IsNotExist(statErr) {
 		t.Fatalf("dst must not exist after a timed-out copy; stat err = %v", statErr)
+	}
+}
+
+// The fstat of the opened source is bounded like the stat it replaced: a worker that never
+// returns makes the copy time out instead of hanging.
+func TestSecondaryCopyFileSourceStatTimeout(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	if err := os.WriteFile(src, []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	park := make(chan struct{})
+	finished := make(chan struct{})
+	prev := secondaryStatSource
+	t.Cleanup(func() {
+		close(park)
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Error("timed out waiting for the abandoned stat worker")
+		}
+		secondaryStatSource = prev
+	})
+	secondaryStatSource = func(*os.File) (os.FileInfo, error) {
+		<-park
+		close(finished)
+		return nil, errors.New("released")
+	}
+	cfg := &config.Config{SecondaryEnabled: true, SecondaryPath: dir, FsIoTimeoutSeconds: 1}
+	s, err := NewSecondaryStorage(cfg, newTestLogger(), "")
+	if err != nil {
+		t.Fatalf("NewSecondaryStorage: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.copyFile(t.Context(), src, filepath.Join(dir, "dst"), nil) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, safefs.ErrTimeout) {
+			t.Fatalf("want safefs.ErrTimeout, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("copyFile hung on the fstat of the source")
+	}
+}
+
+// A FIFO source no longer hangs the open: it is refused as not a regular file.
+func TestSecondaryCopyFileFifoSourceIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "src.fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo unsupported: %v", err)
+	}
+	cfg := &config.Config{SecondaryEnabled: true, SecondaryPath: dir, FsIoTimeoutSeconds: 1}
+	s, err := NewSecondaryStorage(cfg, newTestLogger(), "")
+	if err != nil {
+		t.Fatalf("NewSecondaryStorage: %v", err)
+	}
+	if err := s.copyFile(t.Context(), fifo, filepath.Join(dir, "dst"), nil); !errors.Is(err, safefs.ErrNotRegular) {
+		t.Fatalf("want safefs.ErrNotRegular, got %v", err)
 	}
 }
 

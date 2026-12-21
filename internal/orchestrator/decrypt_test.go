@@ -2289,7 +2289,7 @@ func TestInspectRcloneBundleManifest_TarReadErrorInLoop(t *testing.T) {
 
 	// Create fake rclone that cats the truncated bundle
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", bundlePath)
+	script := "#!/bin/sh\ncat " + shellQuote(bundlePath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2336,7 +2336,7 @@ func TestInspectRcloneBundleManifest_UnmarshalError(t *testing.T) {
 
 	// Create fake rclone that cats the bundle
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", bundlePath)
+	script := "#!/bin/sh\ncat " + shellQuote(bundlePath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2391,7 +2391,7 @@ func TestInspectRcloneBundleManifest_ValidManifest(t *testing.T) {
 
 	// Create fake rclone that cats the bundle
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", bundlePath)
+	script := "#!/bin/sh\ncat " + shellQuote(bundlePath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2428,7 +2428,7 @@ func TestInspectRcloneMetadataManifest_EmptyData(t *testing.T) {
 
 	// Create fake rclone that cats the empty file
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2465,7 +2465,7 @@ func TestInspectRcloneMetadataManifest_LegacyPlainEncryption(t *testing.T) {
 	}
 
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2512,7 +2512,7 @@ func TestInspectRcloneMetadataManifest_LegacyWithComments(t *testing.T) {
 	}
 
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -2554,7 +2554,7 @@ func TestInspectRcloneMetadataManifest_LegacyIncludesTargetsAndVersions(t *testi
 	}
 
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", metadataPath)
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -4585,9 +4585,9 @@ func TestInspectRcloneMetadataManifestIgnoresRcloneNoiseOnStderr(t *testing.T) {
 	}
 
 	scriptPath := filepath.Join(tmpDir, "rclone")
-	script := fmt.Sprintf("#!/bin/sh\n"+
-		"echo '2026/09/05 19:53:22 NOTICE: Config file \"/root/.config/rclone/rclone.conf\" not found - using defaults' >&2\n"+
-		"cat %q\n", metadataPath)
+	script := "#!/bin/sh\n" +
+		"echo '2026/09/05 19:53:22 NOTICE: Config file \"/root/.config/rclone/rclone.conf\" not found - using defaults' >&2\n" +
+		"cat " + shellQuote(metadataPath) + "\n"
 	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake rclone: %v", err)
 	}
@@ -4672,5 +4672,30 @@ func TestResolvePreparedArchivePathNamesAMissingModePlain(t *testing.T) {
 	_, err := resolvePreparedArchivePath(t.TempDir(), "/staging/backup.tar.age", "")
 	if err == nil || !strings.HasSuffix(err.Error(), "but encryption mode is plain") {
 		t.Fatalf("resolvePreparedArchivePath() error = %v; want it to name the plain mode", err)
+	}
+}
+
+// A remote .metadata that opens with a brace is JSON only: truncated, it is an error and the
+// candidate is skipped, never read as a legacy file with empty fields.
+func TestInspectRcloneMetadataManifestBrokenJSONIsAnError(t *testing.T) {
+	tmpDir := t.TempDir()
+	metadataPath := filepath.Join(tmpDir, "broken.metadata")
+	if err := os.WriteFile(metadataPath, []byte(`{"hostname":"other"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\ncat " + shellQuote(metadataPath) + "\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "rclone"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prependPathEnv(t, tmpDir)
+	logger := logging.New(types.LogLevelError, false)
+	logger.SetOutput(io.Discard)
+
+	got, err := inspectRcloneMetadataManifest(context.Background(), "gdrive:b.tar.xz.metadata", "gdrive:b.tar.xz", logger)
+	if got != nil || err == nil || !strings.Contains(err.Error(), "failed to parse manifest as JSON") {
+		t.Fatalf("manifest = %v, err = %v; want a JSON parse error", got, err)
+	}
+	if _, ok := errors.AsType[*backup.ManifestParseError](err); !ok {
+		t.Fatalf("err = %T, want a ManifestParseError", err)
 	}
 }

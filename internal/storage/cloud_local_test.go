@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -57,10 +58,41 @@ func (r *argvRecorder) exec(_ context.Context, _ string, args ...string) ([]byte
 	r.mu.Lock()
 	r.calls = append(r.calls, append([]string(nil), args...))
 	r.mu.Unlock()
+	// A local-form upload goes to a temp name and is renamed: rclone's local backend creates
+	// that file, so the fake does.
+	if args[0] == "copyto" && strings.HasPrefix(filepath.Base(args[len(args)-1]), ".tmp-") {
+		// like rclone, which creates the missing parent folders of a copyto
+		if err := os.MkdirAll(filepath.Dir(args[len(args)-1]), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(args[len(args)-1], []byte("x"), 0o644); err != nil {
+			return nil, err
+		}
+	}
 	if r.respond == nil {
 		return nil, nil
 	}
 	return r.respond(args)
+}
+
+var uploadTempName = regexp.MustCompile(`\.tmp-[0-9a-f]{16}`)
+
+// uploadDest is what the copyto of a file to remoteFile names as its destination: the final
+// name for a real remote, a random ".tmp-" name in the same folder for the local form.
+func (f cloudForm) uploadDest(remoteFile string) string {
+	if !f.local() {
+		return remoteFile
+	}
+	return filepath.Dir(remoteFile) + "/.tmp-<rand>"
+}
+
+// uploadArgv is the argv of that copyto: the local form carries the flags that make
+// rclone try once and leave the time to ProxSave, the remote form has none.
+func (f cloudForm) uploadArgv(src, remoteFile string) string {
+	if !f.local() {
+		return "copyto " + src + " " + remoteFile
+	}
+	return "copyto --retries 1 --low-level-retries 1 --local-no-set-modtime " + src + " " + f.uploadDest(remoteFile)
 }
 
 func (r *argvRecorder) argv() []string {
@@ -68,7 +100,7 @@ func (r *argvRecorder) argv() []string {
 	defer r.mu.Unlock()
 	out := make([]string, 0, len(r.calls))
 	for _, call := range r.calls {
-		out = append(out, strings.Join(call, " "))
+		out = append(out, uploadTempName.ReplaceAllString(strings.Join(call, " "), ".tmp-<rand>"))
 	}
 	return out
 }
@@ -201,7 +233,7 @@ func TestCloudLocalFormUploadAndVerification(t *testing.T) {
 				t.Fatalf("Store: %v", err)
 			}
 			requireArgv(t, rec.argv(),
-				"copyto "+archive+" "+remoteFile,
+				form.uploadArgv(archive, remoteFile),
 				"lsl "+remoteFile,
 				"lsl "+form.base+" --max-depth 1",
 			)
@@ -317,7 +349,7 @@ func TestCloudLocalFormLogUpload(t *testing.T) {
 			if err := cs.UploadToRemotePath(context.Background(), src, dest, true); err != nil {
 				t.Fatalf("UploadToRemotePath: %v", err)
 			}
-			requireArgv(t, rec.argv(), "copyto "+src+" "+dest, "lsl "+dest)
+			requireArgv(t, rec.argv(), form.uploadArgv(src, dest), "lsl "+dest)
 		})
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/tis24dev/proxsave/internal/logging"
+	"github.com/tis24dev/proxsave/internal/ui/components"
 )
 
 // The boot restore category carries the kernel parameters an operator wrote on the
@@ -157,10 +158,74 @@ type kernelCmdlineMerge struct {
 	merged string   // the target line with the carried parameters appended
 	added  []string // parameters carried from the backup
 	kept   []string // backup parameters not carried: the target sets the same key differently
+
+	notKnown []string // backup parameters not carried: not on the list ProxSave knows
 }
 
-// mergeKernelCmdline carries every parameter of source that is not a system one and
-// whose key the target does not already set. When both set a key, the target's
+// knownKernelParamKeys are the parameters carried by exact key, as kernelParamKey
+// returns them. The rest of the list is bootKnownKernelParamPrefixes, the vfio family
+// and initcall_blacklist=sysfb_init. The source line comes from the backup storage,
+// so a parameter is carried only when ProxSave knows it: init=, systemd.* and the
+// like would run as root at the next boot.
+var knownKernelParamKeys = map[string]bool{
+	"intel_iommu":       true,
+	"amd_iommu":         true,
+	"iommu":             true,
+	"intremap":          true,
+	"pcie_acs_override": true,
+	"pci":               true,
+	"pcie_aspm":         true,
+	"pcie_port_pm":      true,
+	"video":             true,
+	"nomodeset":         true,
+	"console":           true,
+	"consoleblank":      true,
+	"quiet":             true,
+	"intel_pstate":      true,
+	"amd_pstate":        true,
+	"isolcpus":          true,
+	"nohz_full":         true,
+	"rcu_nocbs":         true,
+	"net.ifnames":       true,
+	"biosdevname":       true,
+}
+
+// bootKnownKernelParamPrefixes carry every parameter of a module ("x.*"), plus the
+// vfio family, whose modules are named vfio, vfio_pci, vfio_iommu_type1 and so on.
+var bootKnownKernelParamPrefixes = []string{
+	"iommu.", "vfio", "kvm.", "kvm_intel.", "kvm_amd.",
+	"nvme_core.", "usbcore.", "i915.", "amdgpu.", "nouveau.",
+	"processor.", "intel_idle.",
+}
+
+// kernelParamPlainChars are the characters a carried parameter may hold.
+const kernelParamPlainChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.,:=+/@%-"
+
+// knownKernelParam reports whether a token is on the list of parameters ProxSave
+// carries. A token with any character outside kernelParamPlainChars is never carried:
+// grub-mkconfig writes it unquoted into grub.cfg, which GRUB reads as a script.
+func knownKernelParam(token string) bool {
+	if strings.Trim(token, kernelParamPlainChars) != "" {
+		return false
+	}
+	key := kernelParamKey(token)
+	if key == "initcall_blacklist" {
+		_, value, ok := strings.Cut(token, "=")
+		return ok && value == "sysfb_init"
+	}
+	if knownKernelParamKeys[key] {
+		return true
+	}
+	for _, prefix := range bootKnownKernelParamPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeKernelCmdline carries every known parameter of source that is not a system one
+// and whose key the target does not already set. When both set a key, the target's
 // value stays. A target with nothing to add is returned byte for byte.
 func mergeKernelCmdline(source, target string) kernelCmdlineMerge {
 	targetParams, targetInit := splitAtInitArgs(splitKernelCmdline(target))
@@ -180,10 +245,15 @@ func mergeKernelCmdline(source, target string) kernelCmdlineMerge {
 			continue
 		}
 		seen[tok] = true
+		if targetTokens[tok] {
+			continue
+		}
+		if !knownKernelParam(tok) {
+			res.notKnown = append(res.notKnown, tok)
+			continue
+		}
 		if targetKeys[key] {
-			if !targetTokens[tok] {
-				res.kept = append(res.kept, tok)
-			}
+			res.kept = append(res.kept, tok)
 			continue
 		}
 		res.added = append(res.added, tok)
@@ -433,6 +503,29 @@ func carriedKernelParams(source string) string {
 	return strings.Join(added, " ")
 }
 
+// bootShown makes a value from the backup fit on one log line: the kernel command
+// line comes from the storage, and a control character in it would reach the
+// terminal or split the record.
+func bootShown(value string) string {
+	return components.SanitizeLine(value)
+}
+
+// logNotKnownKernelParams lists, once and in order, the backup parameters ProxSave
+// does not know and so does not carry.
+func logNotKnownKernelParams(logger *logging.Logger, notKnown []string) {
+	if len(notKnown) == 0 {
+		return
+	}
+	logger.Debug("Boot configuration: %d backup parameter(s) outside the list ProxSave carries", len(notKnown))
+	logger.Info("Boot configuration - backup parameters not carried, not known to ProxSave: %s", bootShown(strings.Join(notKnown, " ")))
+}
+
+// logNotKnownFromSource is logNotKnownKernelParams for the paths that stop before the
+// merge ran.
+func logNotKnownFromSource(logger *logging.Logger, source string) {
+	logNotKnownKernelParams(logger, mergeKernelCmdline(source, "").notKnown)
+}
+
 // mergeBootKernelCmdline writes the backup's kernel parameters into the boot
 // configuration detectBootTarget found. It reports whether a file changed and
 // whether a warning was logged; nothing is written when the bootloader or the file
@@ -443,9 +536,10 @@ func mergeBootKernelCmdline(logger *logging.Logger, destRoot string, target boot
 		logger.Warning("Boot configuration - kernel command line missing from the backup: nothing merged")
 		return false, true
 	}
-	logger.Info("Boot configuration - kernel command line of the backed-up host: %s", source)
+	logger.Info("Boot configuration - kernel command line of the backed-up host: %s", bootShown(source))
 
 	if target.kind == bootLoaderUnknown {
+		logNotKnownFromSource(logger, source)
 		logger.Warning("Boot configuration - bootloader not recognized (%s): nothing written; kernel parameters from the backup: %s", target.reason, carriedKernelParams(source))
 		return false, true
 	}
@@ -457,11 +551,13 @@ func mergeBootKernelCmdline(logger *logging.Logger, destRoot string, target boot
 
 	info, err := restoreFS.Stat(target.file)
 	if err != nil {
+		logNotKnownFromSource(logger, source)
 		logger.Warning("Boot configuration - cannot read %s: %v; kernel parameters from the backup: %s", target.file, err, carriedKernelParams(source))
 		return false, true
 	}
 	data, err := restoreFS.ReadFile(target.file)
 	if err != nil {
+		logNotKnownFromSource(logger, source)
 		logger.Warning("Boot configuration - cannot read %s: %v; kernel parameters from the backup: %s", target.file, err, carriedKernelParams(source))
 		return false, true
 	}
@@ -474,6 +570,7 @@ func mergeBootKernelCmdline(logger *logging.Logger, destRoot string, target boot
 		updated = merge.merged + "\n"
 	default:
 		if dropIn := grubDropInSettingCmdlineDefault(destRoot); dropIn != "" {
+			logNotKnownFromSource(logger, source)
 			logger.Warning("Boot configuration - %s sets %s after %s: nothing written; kernel parameters from the backup: %s", dropIn, grubCmdlineDefaultVar, target.file, carriedKernelParams(source))
 			return false, true
 		}
@@ -482,14 +579,16 @@ func mergeBootKernelCmdline(logger *logging.Logger, destRoot string, target boot
 			return merge.merged
 		})
 		if err != nil {
+			logNotKnownFromSource(logger, source)
 			logger.Warning("Boot configuration - %s in %s not recognized (%v): nothing written; kernel parameters from the backup: %s", grubCmdlineDefaultVar, target.file, err, carriedKernelParams(source))
 			return false, true
 		}
 	}
 
 	if len(merge.kept) > 0 {
-		logger.Info("Boot configuration - backup parameters not carried, this host sets them differently: %s", strings.Join(merge.kept, " "))
+		logger.Info("Boot configuration - backup parameters not carried, this host sets them differently: %s", bootShown(strings.Join(merge.kept, " ")))
 	}
+	logNotKnownKernelParams(logger, merge.notKnown)
 	if len(merge.added) == 0 {
 		logger.Info("Boot configuration - no kernel parameters to add to %s", target.file)
 		return false, false

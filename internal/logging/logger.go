@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -16,10 +17,15 @@ import (
 )
 
 // osOpenFile and fileWrite are indirected so tests can simulate a blocking/dead
-// log mount on the open and the write paths.
+// log mount on the open and the write paths. The default open refuses anything that is
+// not a regular file (safefs.OpenRegular): LOG_PATH may be on a share another host
+// writes, and a symlink, FIFO or device planted at the predictable log name must not be
+// followed or opened.
 var (
-	osOpenFile = os.OpenFile
-	fileWrite  = func(w io.Writer, s string) (int, error) { return fmt.Fprint(w, s) }
+	osOpenFile = safefs.OpenRegular
+	// osOpenFileAt is the open relative to a directory the caller holds (OpenLogFileIn).
+	osOpenFileAt = safefs.OpenRegularAt
+	fileWrite    = func(w io.Writer, s string) (int, error) { return fmt.Fprint(w, s) }
 )
 
 // logWriteTimeoutCap bounds how long a single log-line write may block before the
@@ -60,8 +66,12 @@ type Logger struct {
 	fileWriteGap      int
 	fileWriteGapCause error
 	fileIncomplete    bool
-	warningCount      int64
-	errorCount        int64
+	// runLogInfo is the identity of the file this run's log was opened as. It outlives
+	// the close, so a later read-back can tell this run's file from another file that
+	// took the name. nil while no file was ever opened. Guarded by mu.
+	runLogInfo   os.FileInfo
+	warningCount int64
+	errorCount   int64
 	// notifyCount tracks NOTIFY-ERR lines: notification/communication failures that
 	// display as errors but are warning-weight for the run status (never escalate the
 	// exit code / gauge to error). Kept separate from errorCount so a notify failure
@@ -90,7 +100,8 @@ type Logger struct {
 // This is a defense-in-depth net on top of source-level redaction; empty/too
 // short secrets are ignored, and both raw and URL-encoded forms are covered.
 func (l *Logger) RegisterSecret(s string) {
-	forms := secretReplaceForms([]string{s})
+	// The sanitized form too: the record is masked again once it is one clean line.
+	forms := secretReplaceForms([]string{s, oneLineRecord(s)})
 	if len(forms) == 0 {
 		return
 	}
@@ -180,6 +191,18 @@ func (l *Logger) SetLevel(level types.LogLevel) {
 
 // OpenLogFile opens a log file and starts real-time writing.
 func (l *Logger) OpenLogFile(logPath string) error {
+	return l.openLogFile(nil, logPath)
+}
+
+// OpenLogFileIn is OpenLogFile for a folder the caller already checked and holds open: the
+// file is created relative to dir (by openat), so what happens to the folder's name
+// afterwards cannot redirect it. logPath is the configured path of the file; it is what
+// GetLogFilePath reports.
+func (l *Logger) OpenLogFileIn(dir *os.File, logPath string) error {
+	return l.openLogFile(dir, logPath)
+}
+
+func (l *Logger) openLogFile(dir *os.File, logPath string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// If a log file is already open, close it first.
@@ -191,12 +214,13 @@ func (l *Logger) OpenLogFile(logPath string) error {
 		}
 	}
 
-	file, err := l.openFileBounded(logPath)
+	file, err := l.openFileBounded(dir, logPath)
 	if err != nil {
 		return fmt.Errorf("failed to open log file %s: %w", logPath, err)
 	}
 
 	l.logFile = file
+	l.runLogInfo = l.statOpenedLocked(file, logPath)
 	l.fileSinkDisabled = false
 	l.fileWriteGap, l.fileWriteGapCause, l.fileIncomplete = 0, nil, false
 	// A fresh mount must start with a clean strike count: OpenLogFile is the only
@@ -206,12 +230,43 @@ func (l *Logger) OpenLogFile(logPath string) error {
 	return nil
 }
 
+// statOpenedLocked takes the identity of a log file just opened, bounded like the open.
+// nil when it cannot be taken: the run then counts from the logger, not from the file.
+func (l *Logger) statOpenedLocked(f *os.File, logPath string) os.FileInfo {
+	if l.ioTimeout <= 0 {
+		fi, err := f.Stat()
+		if err != nil {
+			return nil
+		}
+		return fi
+	}
+	fi, err := safefs.Run(context.Background(), "logstat", logPath, l.ioTimeout, func() (os.FileInfo, error) {
+		return f.Stat()
+	})
+	if err != nil {
+		return nil
+	}
+	return fi
+}
+
+// RunLogFileInfo returns the identity of the file the logger opened as this run's log,
+// or nil when no log file was ever opened. It stays available after CloseLogFile.
+func (l *Logger) RunLogFileInfo() os.FileInfo {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.runLogInfo
+}
+
 // openFileBounded performs the O_SYNC create+open, bounded by l.ioTimeout when set
 // (0 = unbounded, legacy). On timeout safefs returns *TimeoutError and abandons the
 // worker goroutine; the caller falls back to stdout-only. Caller must hold l.mu.
-func (l *Logger) openFileBounded(logPath string) (*os.File, error) {
+func (l *Logger) openFileBounded(dir *os.File, logPath string) (*os.File, error) {
 	open := func() (*os.File, error) {
-		// O_SYNC forces immediate writes to disk (real-time, no buffering).
+		if dir != nil {
+			return osOpenFileAt(dir, filepath.Base(logPath), logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_SYNC, 0600)
+		}
+		// O_SYNC forces immediate writes to disk (real-time, no buffering). No O_EXCL: an
+		// existing regular file is appended to (two commands in one second share a name).
 		return osOpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_SYNC, 0600)
 	}
 	if l.ioTimeout <= 0 {
@@ -410,6 +465,7 @@ func assembleConsoleLine(timestamp, colorCode, levelStr, resetCode, message stri
 // BootstrapLogger print early semantic lines with the same prefix as the main
 // Logger, so the console format stays consistent across the whole run.
 func FormatConsoleLogLine(timestamp string, level types.LogLevel, message string, useColor bool) string {
+	message = oneLineRecord(message)
 	var colorCode, resetCode string
 	if useColor {
 		resetCode = "\033[0m"
@@ -484,6 +540,16 @@ func (l *Logger) emit(level types.LogLevel, label string, colorOverride string, 
 		// URL-encoded) from the line before it hits stdout, the log file, or
 		// the issue summary (the log is shipped off-host to secondary/cloud).
 		message = applySecretForms(message, l.secrets)
+	}
+	// One record is one physical line: after the masking (a secret may span lines),
+	// so file, console, mirror and issue summary all carry the same single line.
+	message = oneLineRecord(message)
+	if len(l.secrets) > 0 {
+		// Again after the sanitizer: a control or zero-width character inside a secret,
+		// or a line break inside one, hid it from the first pass. A mask keeps the last
+		// characters of its secret, so a line break can come back with it: the record is
+		// made one physical line again after this last transformation.
+		message = oneLineRecord(applySecretForms(message, l.secrets))
 	}
 
 	var colorCode string
@@ -705,6 +771,14 @@ func (l *Logger) Critical(format string, args ...any) {
 func (l *Logger) AppendRaw(message string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if len(l.secrets) > 0 {
+		message = applySecretForms(message, l.secrets)
+	}
+	message = oneLineRecord(message)
+	if len(l.secrets) > 0 {
+		// A mask can bring a line break back (see emit): one line after the last pass.
+		message = oneLineRecord(applySecretForms(message, l.secrets))
+	}
 	timestamp := time.Now().Format(l.timeFormat)
 	// Mirror the raw line to the COLORED tap as an INFO-level line (the same shape
 	// the file records it, and the same color logWithLabel gives Info), so a

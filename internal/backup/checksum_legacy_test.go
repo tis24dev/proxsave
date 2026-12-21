@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,16 +98,42 @@ func TestLoadManifestInvalidJSONError(t *testing.T) {
 	}
 }
 
+// A sidecar that opens with "{" is JSON: when it is broken the legacy reader is never tried,
+// whatever its archive does or does not look like.
+func TestLoadManifestBrokenJSONSidecarNeverFallsBackToLegacy(t *testing.T) {
+	tmp := t.TempDir()
+	archive := filepath.Join(tmp, "h-backup-20260101-000000.tar.zst")
+	if err := os.WriteFile(archive, []byte("d"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	path := archive + ".metadata"
+	if err := os.WriteFile(path, []byte(`{"hostname":"other"`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := LoadManifest(path)
+	var parseErr *ManifestParseError
+	if !errors.As(err, &parseErr) || m != nil {
+		t.Fatalf("LoadManifest = %v, %v; want a ManifestParseError", m, err)
+	}
+	if !strings.Contains(err.Error(), "failed to parse manifest as JSON") || strings.Contains(err.Error(), "legacy") {
+		t.Fatalf("error = %v; want the JSON cause only", err)
+	}
+}
+
 func TestLoadManifestMetadataErrorIncludesLegacyCause(t *testing.T) {
 	tmp := t.TempDir()
 	path := filepath.Join(tmp, "missing-archive.tar.zst.metadata")
-	if err := os.WriteFile(path, []byte("{"), 0o640); err != nil {
+	if err := os.WriteFile(path, []byte("COMPRESSION_TYPE=zstd\n"), 0o640); err != nil {
 		t.Fatalf("write invalid metadata: %v", err)
 	}
 
 	_, err := LoadManifest(path)
 	if err == nil {
 		t.Fatal("expected error for metadata with missing archive")
+	}
+	if _, ok := errors.AsType[*ManifestParseError](err); !ok {
+		t.Fatalf("error=%v; want a ManifestParseError", err)
 	}
 	if !strings.Contains(err.Error(), "failed to parse manifest as JSON") {
 		t.Fatalf("error=%v; want JSON parse cause in combined error", err)
@@ -116,5 +143,31 @@ func TestLoadManifestMetadataErrorIncludesLegacyCause(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "cannot stat archive") {
 		t.Fatalf("error=%v; want legacy stat cause", err)
+	}
+}
+
+// The owner of a payload: JSON wins, a broken JSON payload is an error and never a legacy file,
+// and a real legacy payload still names its host.
+func TestOwnerFromManifestBytesStrict(t *testing.T) {
+	if host, id, err := OwnerFromManifestBytesStrict([]byte(`{"hostname":" h ","server_id":"s"}`)); err != nil || host != "h" || id != "s" {
+		t.Fatalf("json = %q %q %v", host, id, err)
+	}
+	if host, id, err := OwnerFromManifestBytesStrict([]byte("HOSTNAME=legacy\nCOMPRESSION_TYPE=zstd\n")); err != nil || host != "legacy" || id != "" {
+		t.Fatalf("legacy = %q %q %v", host, id, err)
+	}
+	for _, payload := range []string{
+		"HOSTNAME=other\n" + strings.Repeat("x", 70000) + "\n",
+		strings.Repeat("x", 70000) + "\nHOSTNAME=other\n",
+	} {
+		host, id, err := OwnerFromManifestBytesStrict([]byte(payload))
+		if _, ok := errors.AsType[*ManifestParseError](err); !ok || host != "" || id != "" {
+			t.Fatalf("overlong legacy line = %q %q %v; want a ManifestParseError", host, id, err)
+		}
+	}
+	for _, payload := range []string{`{"hostname":"other"`, "  \n{"} {
+		host, id, err := OwnerFromManifestBytesStrict([]byte(payload))
+		if _, ok := errors.AsType[*ManifestParseError](err); !ok || host != "" || id != "" {
+			t.Fatalf("%q = %q %q %v; want a ManifestParseError", payload, host, id, err)
+		}
 	}
 }

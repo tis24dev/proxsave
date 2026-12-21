@@ -13,7 +13,7 @@ p1=""
 p2=""
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--max-depth | --bwlimit | --transfers) shift 2 ;;
+	--max-depth | --bwlimit | --transfers | --retries | --low-level-retries) shift 2 ;;
 	--files-only) files_only=1; shift ;;
 	--*) shift ;;
 	*)

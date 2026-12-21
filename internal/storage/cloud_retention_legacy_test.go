@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -57,7 +56,7 @@ func cloudLegacyFixture(t *testing.T, ownArchiveHost, thisHost, legacySidecar st
 			if legacySidecar != "" && strings.Contains(target, legacyCloudArchive) && strings.HasSuffix(target, ".metadata") {
 				return []byte(legacySidecar), nil
 			}
-			return nil, fmt.Errorf("cannot read %s", target)
+			return nil, rcloneExit(3) // a manifest that is not there
 		}
 		joined := strings.Join(args, " ")
 		if strings.Contains(joined, "delete") {

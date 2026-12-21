@@ -301,7 +301,7 @@ func TestCloudStderrIsNeverData(t *testing.T) {
 	if err != nil || len(backups) != 1 || backups[0].BackupFile != name || backups[0].Size != 7 {
 		t.Fatalf("listing (lsl): %+v %v", backups, err)
 	}
-	if host, _ := newCloud(t, nil).remoteManifestOwner(ctx, name); host != "node" {
+	if host, _, _ := newCloud(t, nil).remoteManifestOwner(ctx, name); host != "node" {
 		t.Fatalf("manifest (cat): host %q, want node", host)
 	}
 	if count := newCloud(t, nil).countLogFiles(ctx, nil); count != 1 {

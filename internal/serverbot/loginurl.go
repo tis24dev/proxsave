@@ -43,6 +43,27 @@ func TrustedLoginURL(raw, serverAPIHost string) string {
 	return safe
 }
 
+// TrustedPingURL returns a ping URL handed over by the bot server only if it is a clean
+// URL (SanitizeLoginURL rules), uses https, carries no user info and lives on the same
+// registrable domain as serverAPIHost, the rule TrustedLoginURL applies to the login link.
+// The daemon POSTs to these URLs as root, with a log tail, so a compromised or intercepted
+// answer must not be able to aim them at a LAN address, a cleartext endpoint or a foreign
+// host. All-or-nothing, fail-closed to "".
+func TrustedPingURL(raw, serverAPIHost string) string {
+	safe := SanitizeLoginURL(raw)
+	if safe == "" {
+		return ""
+	}
+	u, err := url.Parse(safe)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" {
+		return ""
+	}
+	if !sameRegistrableDomain(safe, serverAPIHost) {
+		return ""
+	}
+	return safe
+}
+
 // portalLoginMaxLen caps the sign-in identity at the RFC 5321 maximum forward-path
 // length. The identity is a display string, so an over-long value is a hostile or
 // broken server, not a legitimate address.

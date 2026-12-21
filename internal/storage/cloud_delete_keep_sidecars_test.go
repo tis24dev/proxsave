@@ -49,7 +49,7 @@ func TestCloudRetentionKeepsSidecarsWhenArchiveDeleteFails(t *testing.T) {
 			return []byte(out.String()), nil
 		case "cat":
 			if _, ok := remote[target]; !ok {
-				return []byte(target + ": object not found"), errors.New("exit status 1")
+				return []byte(target + ": object not found"), rcloneExit(3)
 			}
 			return []byte(`{"hostname":"node"}`), nil
 		case "deletefile":

@@ -38,7 +38,9 @@ type SecondaryStorage struct {
 	basePath   string
 	fsDetector *FilesystemDetector
 	fsInfo     *FilesystemInfo
-	lastRet    RetentionSummary
+	// reads stops the manifest reads of this location after the first abandoned one.
+	reads   readGate
+	lastRet RetentionSummary
 	// thisRunArchive is the base name of the archive the last Store was handed. See
 	// LocalStorage.thisRunArchive.
 	thisRunArchive string
@@ -244,8 +246,13 @@ func (s *SecondaryStorage) Store(ctx context.Context, backupFile string, metadat
 		failedAssoc := make([]string, 0)
 
 		for _, srcFile := range associatedFiles {
-			if _, err := safefs.Stat(ctx, srcFile, fsIoTimeout(s.config)); err != nil {
+			// Lstat, not Stat: a sidecar that is not a regular file (a symlink another
+			// host planted on the share) is not copied.
+			if fi, err := safefs.Lstat(ctx, srcFile, fsIoTimeout(s.config)); err != nil {
 				continue // Skip if doesn't exist
+			} else if !fi.Mode().IsRegular() {
+				s.logger.Debug("Secondary Storage: copy - skipping sidecar %s: not a regular file", filepath.Base(srcFile))
+				continue
 			}
 
 			destAssocFile := filepath.Join(s.basePath, filepath.Base(srcFile))
@@ -311,15 +318,39 @@ func (s *SecondaryStorage) countBackups(ctx context.Context) int {
 	return len(backups)
 }
 
+// secondaryStatTemp is the fstat of the temp file before the rename; a seam so a test can park it.
+var secondaryStatTemp = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
+
+// secondaryLstatDest is the lstat of the destination after the rename; a seam so a test
+// can make it fail.
+var secondaryLstatDest = safefs.Lstat
+
+// errDestinationReplaced is why a copy that was renamed into place is reported as failed:
+// what sits at the destination is no longer the file this copy wrote.
+var errDestinationReplaced = errors.New("destination was replaced during the copy")
+
 // secondaryCloseSourceFile closes the read source after a copy. It is a seam so
 // a test can prove that a close failure on the success path (after the
 // destination has been durably renamed) is treated as best-effort read-side
 // cleanup and never turns a committed copy into a reported failure.
 var secondaryCloseSourceFile = func(f *os.File) error { return f.Close() }
 
-// secondaryChmod is the chmod copyFile mirrors the source mode with; a seam so a test can
-// make it fail.
-var secondaryChmod = safefs.Chmod
+// secondaryFchmod is the chmod copyFile mirrors the source mode with, on the open temp file;
+// a seam so a test can make it fail or swap the temp name under it.
+var secondaryFchmod = func(f *os.File, mode os.FileMode) error { return f.Chmod(mode) }
+
+// secondaryWorkerHook runs first in the bounded workers that touch the temp descriptor
+// ("chmod", "chtimes", "close"); a seam so a test can make a worker run late, after the
+// caller gave up on it.
+var secondaryWorkerHook = func(op string, f *os.File) {}
+
+// secondaryOpenSource opens the source of a copy: no symlink is followed and only a
+// regular file is accepted. A seam so a test can make the open hang like a dead mount.
+var secondaryOpenSource = safefs.OpenRegular
+
+// secondaryStatSource is the fstat of the opened source; a seam so a test can make it hang
+// like a dead mount.
+var secondaryStatSource = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
 
 // copyFile copies a file using Go's io.Copy. modeFailed, when not nil, is told about a
 // copy that was committed without the source mode (the chmod failed). On a FAT-family
@@ -334,40 +365,26 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	// any of them in an uninterruptible syscall.
 	to := fsIoTimeout(s.config)
 
-	sourceInfo, err := safefs.Stat(ctx, src, to)
-	if err != nil {
-		return fmt.Errorf("failed to stat source file %s: %w", src, err)
-	}
-
-	destDir := filepath.Dir(dest)
-	if err := safefs.MkdirAll(ctx, destDir, 0700, to); err != nil {
-		return fmt.Errorf("failed to create destination directory %s: %w", destDir, err)
-	}
-
-	tempFile, err := safefs.CreateTemp(ctx, destDir, fmt.Sprintf(".tmp-%s-", filepath.Base(dest)), to)
-	if err != nil {
-		return fmt.Errorf("failed to create temporary file in %s: %w", destDir, err)
-	}
-	tempName := tempFile.Name()
-	defer func() {
-		if tempFile != nil {
-			if _, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
-				return struct{}{}, tempFile.Close()
-			}); closeErr != nil && err == nil {
-				err = fmt.Errorf("failed to close temporary file %s: %w", tempName, closeErr)
-			}
-		}
-		if tempName != "" {
-			if removeErr := safefs.Remove(ctx, tempName, to); removeErr != nil && err == nil && !os.IsNotExist(removeErr) {
-				err = fmt.Errorf("failed to remove temporary file %s: %w", tempName, removeErr)
-			}
-		}
-	}()
-
-	start := time.Now()
-	sourceFile, err := safefs.Open(ctx, src, to)
+	// The source is opened once, without following a symlink and only if it is a regular
+	// file: BACKUP_PATH may be on a share another host writes, and a sidecar swapped for a
+	// symlink must not have the file it names copied. Its mode and times are the
+	// descriptor's own.
+	sourceFile, err := safefs.Run(ctx, "secondary-open-src", src, to, func() (*os.File, error) {
+		return secondaryOpenSource(src, os.O_RDONLY, 0)
+	})
 	if err != nil {
 		return fmt.Errorf("failed to open source file %s: %w", src, err)
+	}
+	sourceInfo, err := safefs.Run(ctx, "stat", src, to, func() (os.FileInfo, error) {
+		return secondaryStatSource(sourceFile)
+	})
+	if err != nil {
+		if !safefs.IsAbandoned(err) { // an abandoned worker may still use the descriptor
+			_, _ = safefs.Run(ctx, "secondary-close-src", src, to, func() (struct{}, error) {
+				return struct{}{}, sourceFile.Close()
+			})
+		}
+		return fmt.Errorf("failed to stat source file %s: %w", src, err)
 	}
 	defer func() {
 		if sourceFile == nil { // abandoned copy worker may still hold this fd
@@ -386,6 +403,37 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 		}
 	}()
 
+	destDir := filepath.Dir(dest)
+	if err := safefs.MkdirAll(ctx, destDir, 0700, to); err != nil {
+		return fmt.Errorf("failed to create destination directory %s: %w", destDir, err)
+	}
+
+	tempFile, err := safefs.CreateTemp(ctx, destDir, fmt.Sprintf(".tmp-%s-", filepath.Base(dest)), to)
+	if err != nil {
+		return fmt.Errorf("failed to create temporary file in %s: %w", destDir, err)
+	}
+	tempName := tempFile.Name()
+	// The workers below read tf and tfName, which are never reassigned: the caller clears
+	// tempFile and tempName once it abandons a worker, and the worker may still be running.
+	tf, tfName := tempFile, tempName
+	defer func() {
+		if tempFile != nil {
+			if _, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
+				secondaryWorkerHook("close", tf)
+				return struct{}{}, tf.Close()
+			}); closeErr != nil && err == nil {
+				err = fmt.Errorf("failed to close temporary file %s: %w", tempName, closeErr)
+			}
+		}
+		if tempName != "" {
+			if removeErr := safefs.Remove(ctx, tempName, to); removeErr != nil && err == nil && !os.IsNotExist(removeErr) {
+				err = fmt.Errorf("failed to remove temporary file %s: %w", tempName, removeErr)
+			}
+		}
+	}()
+
+	start := time.Now()
+
 	// Stream the bytes under a per-chunk stall budget so a mount dying mid-copy
 	// cannot wedge Read/Write in an uninterruptible (D-state) syscall. The copy
 	// bypasses the shared safefs limiter (it is sequential, so it self-throttles
@@ -402,34 +450,82 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	}
 
 	if _, err := safefs.Run(ctx, "secondary-sync-temp", tempName, to, func() (struct{}, error) {
-		return struct{}{}, tempFile.Sync()
+		return struct{}{}, tf.Sync()
 	}); err != nil {
 		return fmt.Errorf("failed to sync temporary file %s: %w", tempName, err)
 	}
-	_, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
-		return struct{}{}, tempFile.Close()
-	})
-	tempFile = nil
-	if closeErr != nil {
-		return fmt.Errorf("failed to close temporary file %s: %w", tempName, closeErr)
-	}
 
+	// Mode and times go on the open descriptor, never on the temp's name: the share's writer
+	// can swap the name for a symlink at any time.
 	var modeErr error
 	if s.fsInfo != nil && s.fsInfo.Type.hasNoUnixModes() {
 		s.logger.Debug("Secondary storage: mode of %s not mirrored (%s has no Unix permissions)", filepath.Base(dest), s.fsInfo.Type)
-	} else if modeErr = secondaryChmod(ctx, tempName, sourceInfo.Mode(), to); modeErr != nil {
-		s.logger.Debug("Secondary storage: unable to mirror permissions on %s: %v", tempName, modeErr)
+	} else {
+		_, modeErr = safefs.Run(ctx, "chmod", tempName, to, func() (struct{}, error) {
+			secondaryWorkerHook("chmod", tf)
+			return struct{}{}, secondaryFchmod(tf, sourceInfo.Mode())
+		})
+		if modeErr != nil {
+			s.logger.Debug("Secondary storage: unable to mirror permissions on %s: %v", tempName, modeErr)
+		}
 	}
-	if _, err := safefs.Run(ctx, "secondary-chtimes", tempName, to, func() (struct{}, error) {
-		return struct{}{}, os.Chtimes(tempName, sourceInfo.ModTime(), sourceInfo.ModTime())
-	}); err != nil {
-		s.logger.Debug("Secondary storage: unable to mirror timestamps on %s: %v", tempName, err)
+	_, timesErr := safefs.Run(ctx, "secondary-chtimes", tempName, to, func() (struct{}, error) {
+		secondaryWorkerHook("chtimes", tf)
+		return struct{}{}, safefs.ChtimesHeld(tf, tfName, sourceInfo.ModTime(), sourceInfo.ModTime())
+	})
+	if timesErr != nil {
+		s.logger.Debug("Secondary storage: unable to mirror timestamps on %s: %v", tempName, timesErr)
+	}
+	// An abandoned worker may still use the descriptor (and /proc/self/fd/<n>): it is not
+	// closed here. ChtimesHeld keeps it reachable until its syscall returns, and the
+	// finalizer closes it after that.
+	abandoned := safefs.IsAbandoned(modeErr) || safefs.IsAbandoned(timesErr)
+	// The identity of the temp file, taken from its own descriptor: after the rename the
+	// destination must still be this inode, not whatever the share's writer put there.
+	tempInfo, statErr := safefs.Run(ctx, "secondary-stat-temp", tempName, to, func() (os.FileInfo, error) {
+		return secondaryStatTemp(tf)
+	})
+	if statErr != nil {
+		s.logger.Debug("Secondary storage: unable to stat the temporary file %s before the rename: %v", tempName, statErr)
+		if abandoned || safefs.IsAbandoned(statErr) {
+			tempFile = nil // an abandoned worker may still hold the descriptor
+		}
+		return statErr
+	}
+	if !abandoned {
+		_, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
+			secondaryWorkerHook("close", tf)
+			return struct{}{}, tf.Close()
+		})
+		tempFile = nil
+		if closeErr != nil {
+			return fmt.Errorf("failed to close temporary file %s: %w", tempName, closeErr)
+		}
+	} else {
+		tempFile = nil
 	}
 
 	if err := safefs.Rename(ctx, tempName, dest, to); err != nil {
 		return fmt.Errorf("failed to finalize copy to %s: %w", dest, err)
 	}
 	tempName = ""
+	// A rename moves whatever stood at the temp name, a symlink a writer of the share
+	// swapped in included: the destination is only a copy if it is the regular file
+	// whose descriptor this function wrote.
+	destInfo, lstatErr := secondaryLstatDest(ctx, dest, to)
+	if lstatErr != nil {
+		s.logger.Debug("Secondary storage: unable to verify %s after the rename: %v", dest, lstatErr)
+		if errors.Is(lstatErr, fs.ErrNotExist) {
+			return errDestinationReplaced
+		}
+		// A timeout or any other failure: the copy cannot be confirmed, so it is not reported as done.
+		return lstatErr
+	}
+	if !destInfo.Mode().IsRegular() || !os.SameFile(tempInfo, destInfo) {
+		s.logger.Debug("Secondary storage: %s is not the file written to the temporary file (mode %v, same inode as the temporary file: %t)",
+			dest, destInfo.Mode().Type(), os.SameFile(tempInfo, destInfo))
+		return errDestinationReplaced
+	}
 	if modeErr != nil && modeFailed != nil {
 		modeFailed(dest, modeErr)
 	}
@@ -457,6 +553,11 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// An earlier listing of this location abandoned a stat: the same path would park one more
+	// worker on the shared limiter, so nothing is read or statted again, the directory included.
+	if stopped := s.reads.listingStopped(); stopped != nil {
+		return nil, stopped
+	}
 
 	// Find all backup files (legacy + Go naming)
 	globPatterns := []string{
@@ -473,7 +574,7 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 		})
 		if err != nil {
 			s.logger.Debug("Secondary Storage: listing - failed: %v", err)
-			return nil, &StorageError{
+			listErr := &StorageError{
 				Location:    LocationSecondary,
 				Operation:   "list",
 				Path:        s.basePath,
@@ -481,6 +582,11 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 				IsCritical:  false,
 				Recoverable: true,
 			}
+			// An abandoned glob parks a worker like an abandoned stat: not run again.
+			if safefs.IsAbandoned(err) {
+				s.reads.noteListing(listErr)
+			}
+			return nil, listErr
 		}
 		for _, match := range patternMatches {
 			if _, ok := seen[match]; ok {
@@ -536,7 +642,12 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 			if !strings.HasSuffix(match, ".bundle.tar") {
 				// This is a standalone file, check if bundle exists
 				bundlePath := match + ".bundle.tar"
-				if _, err := safefs.Stat(ctx, bundlePath, timeout); err == nil {
+				_, err := safefs.Stat(ctx, bundlePath, timeout)
+				if safefs.IsAbandoned(err) {
+					s.reads.noteListing(err)
+					return nil, err
+				}
+				if err == nil {
 					// Bundle exists, skip the standalone file
 					s.logger.Debug("Skipping standalone file %s (bundle exists at %s)",
 						filepath.Base(match), filepath.Base(bundlePath))
@@ -549,6 +660,7 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 		stat, err := safefs.Stat(ctx, match, timeout)
 		if err != nil {
 			if safefs.IsAbandoned(err) {
+				s.reads.noteListing(err)
 				return nil, err
 			}
 			if os.IsNotExist(err) {
@@ -561,6 +673,19 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 			continue
 		}
 
+		// A FIFO, a device or a socket under a backup name (or a symlink to one) is
+		// planted: never listed and never opened.
+		if plantedBackupName(stat.Mode()) {
+			s.logger.Debug("Secondary storage: %s is a FIFO, device or socket, not listed as a backup", filepath.Base(match))
+			continue
+		}
+
+		verified, sidecarErr := backupHasCompletionSidecar(ctx, match, timeout)
+		if sidecarErr != nil {
+			s.reads.noteListing(sidecarErr)
+			return nil, sidecarErr
+		}
+
 		backups = append(backups, &types.BackupMetadata{
 			BackupFile: match,
 			Timestamp:  stat.ModTime(),
@@ -571,7 +696,7 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 			// GetStats, neither of which needs an owner, and the secondary location is
 			// typically the slowest one (a NAS mount). ApplyRetention fills it in for
 			// the entries it is about to judge, the same way the cloud backend does.
-			Verified: backupHasCompletionSidecar(ctx, match, timeout),
+			Verified: verified,
 		})
 	}
 
@@ -589,6 +714,7 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 				// same way the per-archive loop above does, instead of reporting
 				// a stopped location and handing retention an empty list.
 				if safefs.IsAbandoned(statErr) {
+					s.reads.noteListing(statErr)
 					return nil, statErr
 				}
 				located = false
@@ -717,7 +843,26 @@ func (s *SecondaryStorage) ApplyRetention(ctx context.Context, config RetentionC
 	// is the documented secondary layout, so several hosts routinely write into the
 	// same directory, and the "*-backup-*" glob that produced this list matches every
 	// hostname.
-	s.resolveRetentionOwners(ctx, backups)
+	err = s.resolveRetentionOwners(ctx, backups)
+	if err == nil && !s.reads.open() {
+		// The manifest gate closed in this run: an owner taken from a filename because a
+		// manifest was not read is not an owner, whatever the lookup returned.
+		err = errReadsStopped
+	}
+	if err != nil {
+		// Archives that were not inspected are not judged on their names: nothing is
+		// deleted, as for a listing that failed.
+		s.logger.Debug("Secondary Storage: retention - could not read the owners of the backups: %v", err)
+		s.logger.Info("  List failed: %s", ErrorCause(err))
+		return 0, &StorageError{
+			Location:    LocationSecondary,
+			Operation:   "apply_retention",
+			Path:        s.basePath,
+			Err:         err,
+			IsCritical:  false,
+			Recoverable: true,
+		}
+	}
 	scope, err := applyRetentionHostScope("Secondary storage", retentionIdentity{hostname: s.hostname, aliases: s.hostAliases, serverID: s.serverID, thisRunArchive: s.thisRunArchive}, backups, s.logger)
 	if err != nil {
 		// See LocalStorage.ApplyRetention: a host that cannot name itself does not
@@ -777,13 +922,26 @@ func (s *SecondaryStorage) pruneOrphanLogs(ctx context.Context, backups []*types
 // empty and silently disable the whole mechanism on this backend, with no other
 // symptom. Both values are taken from ONE manifest read and each is written only
 // where nothing was resolved yet, so the two facts can never come from two files.
-func (s *SecondaryStorage) resolveRetentionOwners(ctx context.Context, backups []*types.BackupMetadata) {
+//
+// It returns the first error manifestOwnerFromLocalArchive returns (a manifest that could
+// not be read or parsed, a read that timed out, or errReadsStopped once one did): the
+// entries from there on were not inspected, and a caller that went on would judge them
+// on their file names. Only a manifest that is truly missing leaves the name to decide.
+func (s *SecondaryStorage) resolveRetentionOwners(ctx context.Context, backups []*types.BackupMetadata) error {
 	timeout := fsIoTimeout(s.config)
 	for _, b := range backups {
 		if b == nil {
 			continue
 		}
-		hostname, serverID := manifestOwnerFromLocalArchive(ctx, b.BackupFile, timeout)
+		hostname, serverID, err := manifestOwnerFromLocalArchive(ctx, b.BackupFile, timeout, &s.reads)
+		if err != nil {
+			var unusable *manifestUnusableError
+			if errors.As(err, &unusable) && unusable.detail != "" {
+				s.logger.Debug("Secondary Storage: owner lookup - %s: %s", filepath.Base(b.BackupFile), unusable.detail)
+			}
+			s.logger.Debug("Secondary Storage: owner lookup - %s not inspected: %v", filepath.Base(b.BackupFile), err)
+			return err
+		}
 		if strings.TrimSpace(b.Hostname) == "" {
 			b.Hostname = hostname
 		}
@@ -791,6 +949,7 @@ func (s *SecondaryStorage) resolveRetentionOwners(ctx context.Context, backups [
 			b.ServerID = serverID
 		}
 	}
+	return nil
 }
 
 // applyGFSRetention applies GFS (Grandfather-Father-Son) retention policy
@@ -832,7 +991,10 @@ func (s *SecondaryStorage) GetStats(ctx context.Context) (stats *StorageStats, e
 
 	// Only this host's backups are counted: the listing matches every hostname, and
 	// List reads no manifest, so the owners are looked up as retention looks them up.
-	s.resolveRetentionOwners(ctx, backups)
+	if err := s.resolveRetentionOwners(ctx, backups); err != nil {
+		s.logger.Debug("Secondary Storage: stats - unavailable, the owners of the backups were not read: %v", err)
+		return nil, err
+	}
 	stats = ownedStorageStats(backups, retentionIdentity{hostname: s.hostname, aliases: s.hostAliases, serverID: s.serverID})
 	s.logger.Debug("Secondary Storage: stats - %d of %d listed backups are this host's", stats.TotalBackups, stats.ListedBackups)
 

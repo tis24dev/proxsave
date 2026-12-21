@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/tis24dev/proxsave/internal/logging"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"github.com/tis24dev/proxsave/internal/types"
 )
 
@@ -102,7 +103,12 @@ type incompleteTarget struct {
 
 var osSymlink = os.Symlink
 var osReadlink = os.Readlink
-var osOpen = os.Open
+
+// osOpen opens a copy source that statCopySource saw as a regular file: a swap to a
+// symlink or a FIFO since then fails the open instead of following or blocking on it.
+var osOpen = func(name string) (*os.File, error) {
+	return safefs.OpenRegular(name, os.O_RDONLY, 0)
+}
 var osOpenFile = func(name string, flag int, perm os.FileMode) (io.WriteCloser, error) {
 	return os.OpenFile(name, flag, perm)
 }
@@ -769,8 +775,14 @@ func preservedMode(mode os.FileMode) os.FileMode {
 	return mode & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
 }
 
+// applyMetadata sets owner, mode and times of a staged directory by path, so a
+// directory that is, or sits under, a staged symlink leaving the staging tree is left alone.
 func (c *Collector) applyMetadata(dest string, info os.FileInfo) {
 	if info == nil {
+		return
+	}
+	if link, ok := c.stagedSymlinkAncestor(dest); ok {
+		c.logger.Debug("Skipping metadata of %s: it is under %s, a symlink in the backup", dest, link)
 		return
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
@@ -790,6 +802,35 @@ func (c *Collector) applyMetadata(dest string, info os.FileInfo) {
 		atime := time.Unix(stat.Atim.Sec, stat.Atim.Nsec)
 		mtime := time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
 		if err := os.Chtimes(dest, atime, mtime); err != nil {
+			c.logger.Debug("Failed to set timestamps on %s: %v", dest, err)
+		}
+	}
+}
+
+// applyMetadataHeld sets owner, mode and times through the open descriptor of the file that
+// was written, so nothing a name resolves to later can receive them. The order keeps
+// setuid and setgid: chown clears them, chmod puts them back.
+func (c *Collector) applyMetadataHeld(f *os.File, dest string, info os.FileInfo) {
+	if info == nil {
+		return
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if ok {
+		if err := f.Chown(int(stat.Uid), int(stat.Gid)); err != nil {
+			c.logger.Debug("Failed to chown %s: %v", dest, err)
+		}
+	}
+
+	if err := f.Chmod(preservedMode(info.Mode())); err != nil {
+		c.logger.Debug("Failed to chmod %s: %v", dest, err)
+	}
+
+	if ok {
+		// ProxSave is built and released only for linux/amd64, where these
+		// Timespec fields are int64; 32-bit syscall widths are unsupported.
+		atime := time.Unix(stat.Atim.Sec, stat.Atim.Nsec)
+		mtime := time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec)
+		if err := safefs.ChtimesHeld(f, dest, atime, mtime); err != nil {
 			c.logger.Debug("Failed to set timestamps on %s: %v", dest, err)
 		}
 	}
@@ -845,6 +886,12 @@ func manifestEntryFromResult(err error, size int64) ManifestEntry {
 }
 
 func (c *Collector) safeCopyFile(ctx context.Context, src, dest, description string) error {
+	return c.safeCopyFileUpTo(ctx, src, dest, description, -1)
+}
+
+// safeCopyFileUpTo is safeCopyFile reading at most admitted bytes of a regular file (the
+// size the caller admitted it at); a negative admitted is no limit.
+func (c *Collector) safeCopyFileUpTo(ctx context.Context, src, dest, description string, admitted int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -890,7 +937,7 @@ func (c *Collector) safeCopyFile(ctx context.Context, src, dest, description str
 		return nil
 	}
 
-	err = c.copyRegularFile(src, dest, description, info)
+	err = c.copyRegularFile(ctx, src, dest, description, info, admitted)
 	c.recordSystemManifestEntry(dest, manifestEntryFromResult(err, info.Size()))
 	return err
 }
@@ -1007,27 +1054,33 @@ func (c *Collector) removeExistingSymlinkDestination(dest string) error {
 	return nil
 }
 
-func (c *Collector) copyRegularFile(src, dest, description string, info os.FileInfo) (err error) {
+func (c *Collector) copyRegularFile(ctx context.Context, src, dest, description string, info os.FileInfo, admitted int64) (err error) {
 	if err := c.prepareCopyDestination(src, dest); err != nil {
 		c.incFilesFailed()
 		return err
 	}
 
-	srcFile, err := osOpen(src)
+	// The open may wait for a lease to break: bounded by FS_IO_TIMEOUT and by ctx.
+	open := osOpen // read here: an abandoned worker must not read the variable later
+	srcFile, err := safefs.Run(ctx, "open copy source", src, c.fsIoTimeout(), func() (*os.File, error) {
+		return open(src)
+	})
 	if err != nil {
 		c.incFilesFailed()
 		return fmt.Errorf("failed to open %s: %w", src, err)
 	}
 	defer closeIntoErr(&err, srcFile, "close source file")
 
-	written, err := copyRegularFileContents(srcFile, src, dest)
+	var reader io.Reader = srcFile
+	if admitted >= 0 {
+		reader = &admittedReader{r: srcFile, left: admitted, src: src}
+	}
+	written, err := c.copyRegularFileContents(reader, src, dest, info)
 	if err != nil {
 		c.incFilesFailed()
 		c.NoteStagingWriteError(err)
 		return err
 	}
-
-	c.applyMetadata(dest, info)
 
 	c.incFilesProcessed()
 	c.addBytesCollected(int64(written))
@@ -1036,13 +1089,19 @@ func (c *Collector) copyRegularFile(src, dest, description string, info os.FileI
 	return nil
 }
 
-// copyRegularFileContents copies src into dest. When the copy fails after dest was
-// opened, it removes dest: a copy cut short left the file behind truncated (or empty,
-// when the failure came first), and the archive stored it as if it were the real one. A failure on the dest side comes
-// back as a stagingWriteError, so the caller can tell a full working directory from an
-// unreadable source.
-func copyRegularFileContents(srcFile io.Reader, src, dest string) (int64, error) {
-	destFile, err := osOpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+// copyRegularFileContents copies src into dest and applies info's owner, mode and times
+// to the open file before closing it. A symlink, FIFO or socket at dest is removed first
+// and dest is opened with O_NOFOLLOW, so nothing is written through an existing leaf.
+// A failed copy removes dest (it would be archived as the real file, truncated), and a
+// failure on the dest side comes back as a stagingWriteError, so the caller can tell a
+// full working directory from an unreadable source.
+func (c *Collector) copyRegularFileContents(srcFile io.Reader, src, dest string, info os.FileInfo) (int64, error) {
+	if leaf, err := os.Lstat(dest); err == nil && leaf.Mode()&(os.ModeSymlink|os.ModeNamedPipe|os.ModeSocket) != 0 {
+		if err := os.Remove(dest); err != nil {
+			return 0, &stagingWriteError{fmt.Errorf("file replacement failed - path: %s: %w", dest, err)}
+		}
+	}
+	destFile, err := osOpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		// Nothing was created or truncated: whatever sits at dest is not ours to remove.
 		return 0, &stagingWriteError{fmt.Errorf("failed to create %s: %w", dest, err)}
@@ -1050,6 +1109,11 @@ func copyRegularFileContents(srcFile io.Reader, src, dest string) (int64, error)
 
 	dst := &writeErrRecorder{w: destFile}
 	written, err := io.Copy(dst, srcFile)
+	if err == nil {
+		if held, ok := destFile.(*os.File); ok {
+			c.applyMetadataHeld(held, dest, info)
+		}
+	}
 	closeErr := destFile.Close()
 	if err != nil {
 		_ = os.Remove(dest)
@@ -1063,6 +1127,38 @@ func copyRegularFileContents(srcFile io.Reader, src, dest string) (int64, error)
 		return 0, &stagingWriteError{fmt.Errorf("failed to close %s: %w", dest, closeErr)}
 	}
 	return written, nil
+}
+
+// errGrewPastAdmitted is the cause of a copy stopped because the source held more than the
+// size it was admitted at.
+var errGrewPastAdmitted = errors.New("grew past the size it was admitted at")
+
+// admittedReader reads at most left bytes and fails, instead of ending quietly, when the
+// source holds more.
+type admittedReader struct {
+	r    io.Reader
+	left int64
+	src  string
+}
+
+func (a *admittedReader) Read(p []byte) (int, error) {
+	if a.left <= 0 {
+		var one [1]byte
+		n, err := a.r.Read(one[:])
+		if n > 0 {
+			return 0, fmt.Errorf("%s %w", a.src, errGrewPastAdmitted)
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > a.left {
+		p = p[:a.left]
+	}
+	n, err := a.r.Read(p)
+	a.left -= int64(n)
+	return n, err
 }
 
 // writeErrRecorder remembers the error of the destination side of an io.Copy, which

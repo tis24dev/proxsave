@@ -204,9 +204,7 @@ func TestLocalStorageListSkipsStandaloneWhenBundleExists(t *testing.T) {
 	if err := os.WriteFile(standalone, []byte("standalone"), 0o600); err != nil {
 		t.Fatalf("write standalone: %v", err)
 	}
-	if err := os.WriteFile(bundle, []byte("bundle"), 0o600); err != nil {
-		t.Fatalf("write bundle: %v", err)
-	}
+	writeBundleWithManifest(t, bundle, `{"hostname":"node"}`)
 
 	backups, err := local.List(context.Background())
 	if err != nil {
@@ -607,12 +605,12 @@ func TestLocalStorageLoadMetadataFromBundleParseError(t *testing.T) {
 	header := &tar.Header{
 		Name: "node-backup-20240101-010101.tar.zst.metadata",
 		Mode: 0o600,
-		Size: int64(len("not-json")),
+		Size: int64(len("{not-json")),
 	}
 	if err := tw.WriteHeader(header); err != nil {
 		t.Fatalf("write header: %v", err)
 	}
-	if _, err := tw.Write([]byte("not-json")); err != nil {
+	if _, err := tw.Write([]byte("{not-json")); err != nil {
 		t.Fatalf("write body: %v", err)
 	}
 	if err := tw.Close(); err != nil {
@@ -627,7 +625,7 @@ func TestLocalStorageLoadMetadataFromBundleParseError(t *testing.T) {
 	}
 }
 
-func TestLocalStorageLoadMetadataFromBundleFallsBackToStat(t *testing.T) {
+func TestLocalStorageLoadMetadataOfABundleFallsBackToStat(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -679,9 +677,9 @@ func TestLocalStorageLoadMetadataFromBundleFallsBackToStat(t *testing.T) {
 		t.Fatalf("chtimes: %v", err)
 	}
 
-	meta, err := local.loadMetadataFromBundle(context.Background(), bundlePath)
+	meta, err := local.loadMetadata(context.Background(), bundlePath)
 	if err != nil {
-		t.Fatalf("loadMetadataFromBundle(context.Background(), ) error = %v", err)
+		t.Fatalf("loadMetadata(context.Background(), ) error = %v", err)
 	}
 	if !meta.Timestamp.Equal(modTime) {
 		t.Fatalf("Timestamp = %v, want %v", meta.Timestamp, modTime)

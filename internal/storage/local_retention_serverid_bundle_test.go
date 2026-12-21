@@ -29,7 +29,7 @@ func seedBundledServerIDFixture(t *testing.T, dir string, seeds []serverIDSeed) 
 		path := filepath.Join(dir, seed.name+bundleSuffix)
 		paths[i] = path
 		// created_at matches the mtime set below for the same reason the sidecar
-		// fixture matches them: loadMetadataFromBundle takes the timestamp from the
+		// fixture matches them: loadMetadata takes a bundle's timestamp from the
 		// manifest and falls back to ModTime only when it is zero, so letting the two
 		// disagree would make the ordering depend on which source won.
 		manifest := fmt.Sprintf(`{"hostname":%q,"created_at":%q`, seed.manifestHost, seed.when.Format(time.RFC3339))

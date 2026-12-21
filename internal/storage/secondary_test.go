@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1118,9 +1119,9 @@ func TestSecondaryStorage_Store_ModeNotSetWithoutOwnershipIsReported(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.chmodErr != nil {
-				prev := secondaryChmod
-				secondaryChmod = func(context.Context, string, os.FileMode, time.Duration) error { return tc.chmodErr }
-				t.Cleanup(func() { secondaryChmod = prev })
+				prev := secondaryFchmod
+				secondaryFchmod = func(*os.File, os.FileMode) error { return tc.chmodErr }
+				t.Cleanup(func() { secondaryFchmod = prev })
 			}
 			var buf strings.Builder
 			logger := logging.New(types.LogLevelDebug, false)
@@ -1172,12 +1173,12 @@ func TestSecondaryStorage_Store_ModeSkippedOnFAT(t *testing.T) {
 	} {
 		t.Run(string(tc.fsType), func(t *testing.T) {
 			calls := 0
-			prev := secondaryChmod
-			secondaryChmod = func(context.Context, string, os.FileMode, time.Duration) error {
+			prev := secondaryFchmod
+			secondaryFchmod = func(*os.File, os.FileMode) error {
 				calls++
 				return &os.PathError{Op: "chmod", Path: "x", Err: fs.ErrPermission}
 			}
-			t.Cleanup(func() { secondaryChmod = prev })
+			t.Cleanup(func() { secondaryFchmod = prev })
 
 			var buf strings.Builder
 			logger := logging.New(types.LogLevelDebug, false)
@@ -1202,6 +1203,85 @@ func TestSecondaryStorage_Store_ModeSkippedOnFAT(t *testing.T) {
 			}
 			if calls == 0 || len(issues) != 1 || issues[0] != StoreIssuePermissionsNotSet || !failed {
 				t.Fatalf("chmod calls %d, issues %v, want permissions not set; log:\n%s", calls, issues, buf.String())
+			}
+		})
+	}
+}
+
+// A worker the caller gave up on (the run was cancelled) must not read what the caller then
+// clears: run with -race, the late worker used to read tempFile after copyFile set it to nil.
+func TestSecondaryCopyFileAbandonedWorkersReadNoClearedVariable(t *testing.T) {
+	for _, op := range []string{"chmod", "chtimes", "close"} {
+		t.Run(op, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			prev := secondaryWorkerHook
+			var once sync.Once
+			secondaryWorkerHook = func(got string, _ *os.File) {
+				if got != op {
+					return
+				}
+				once.Do(func() {
+					cancel()
+					time.Sleep(150 * time.Millisecond) // the caller returns and clears its variables meanwhile
+				})
+			}
+			t.Cleanup(func() { secondaryWorkerHook = prev })
+
+			s := newSecondaryStorageForTest(t, &config.Config{SecondaryEnabled: true, SecondaryPath: t.TempDir(), FsIoTimeoutSeconds: 30})
+			src := filepath.Join(t.TempDir(), "node-backup-20240102-030405.tar.zst")
+			if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = s.copyFile(ctx, src, filepath.Join(s.config.SecondaryPath, filepath.Base(src)), nil)
+			time.Sleep(300 * time.Millisecond) // let the late worker finish inside the test
+		})
+	}
+}
+
+// A worker that outlives its time limit still owns the temp descriptor: the caller must not
+// close it. The seam wakes up after the limit and finds the file still open, whichever of the
+// two workers (mode, times) was the one abandoned.
+func TestSecondaryCopyFileKeepsTheTempOpenForAWorkerPastItsLimit(t *testing.T) {
+	for _, op := range []string{"chmod", "chtimes"} {
+		t.Run(op, func(t *testing.T) {
+			var mu sync.Mutex
+			var openAfter error
+			woke := make(chan struct{})
+			prev := secondaryWorkerHook
+			secondaryWorkerHook = func(got string, f *os.File) {
+				if got != op {
+					return
+				}
+				time.Sleep(1500 * time.Millisecond) // FS_IO_TIMEOUT is 1s
+				_, err := f.Stat()
+				mu.Lock()
+				openAfter = err
+				mu.Unlock()
+				close(woke)
+			}
+			t.Cleanup(func() { secondaryWorkerHook = prev })
+
+			s := newSecondaryStorageForTest(t, &config.Config{SecondaryEnabled: true, SecondaryPath: t.TempDir(), FsIoTimeoutSeconds: 1})
+			src := filepath.Join(t.TempDir(), "node-backup-20240102-030405.tar.zst")
+			if err := os.WriteFile(src, []byte("data"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = s.copyFile(context.Background(), src, filepath.Join(s.config.SecondaryPath, filepath.Base(src)), nil)
+			select {
+			case <-woke:
+				t.Fatal("copyFile waited for the worker past its limit")
+			default:
+			}
+			select {
+			case <-woke:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the worker never woke up")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if openAfter != nil {
+				t.Fatalf("the abandoned worker found its descriptor closed: %v", openAfter)
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -524,7 +525,7 @@ func unescapeOctal(s string) string {
 	return result.String()
 }
 
-// PermissionsError is what SetPermissions could not apply to one file: the owner
+// PermissionsError is what SetPermissionsAt could not apply to one file: the owner
 // (chown), the mode (chmod), or both. A nil field is an operation that succeeded. The
 // storage blocks print one fact per failed operation, in the order they run
 // ("  Owner failed: ...", then "  Permissions failed: ...").
@@ -553,34 +554,71 @@ func (e *PermissionsError) Unwrap() []error {
 	return errs
 }
 
-// SetPermissions sets file permissions and ownership, respecting filesystem
-// capabilities. A failed chown no longer stops the chmod, and neither is dropped: the
-// result is a *PermissionsError carrying each operation that failed, nil when both
-// succeeded.
-func (d *FilesystemDetector) SetPermissions(ctx context.Context, path string, uid, gid int, mode os.FileMode, fsInfo *FilesystemInfo) error {
-	// If filesystem doesn't support ownership, skip
+// errNameMissing is what SetPermissionsAt returns for a name that is not in the folder or
+// cannot be reached (said in DEBUG): the caller leaves it alone without a word.
+var errNameMissing = errors.New("name not in the folder")
+
+// heldChown is the chown of a held file; a seam so a test can make it hang like a dead mount.
+var heldChown = safefs.ChownHeld
+
+// SetPermissionsAt sets the owner and the mode of name inside dir, a folder the caller holds
+// open with O_PATH, on a destination another host may write to. The name is held with
+// O_PATH|O_NOFOLLOW under dir and must be a regular file; owner and mode are set on that
+// inode through /proc/self/fd, so no read permission is needed and a planted symlink is
+// never followed. A failed chown does not stop the chmod, and the result is a
+// *PermissionsError carrying each operation that failed, nil when both succeeded. A name
+// that is not a regular file comes back as a *PermissionsError whose Mode is
+// safefs.ErrNotRegular, a name that is missing or unreachable as errNameMissing. path only
+// names the file in errors and DEBUG lines.
+func (d *FilesystemDetector) SetPermissionsAt(ctx context.Context, dir *os.File, name, path string, uid, gid int, mode os.FileMode, fsInfo *FilesystemInfo) error {
 	if fsInfo != nil && !fsInfo.SupportsOwnership {
 		d.logger.Debug("Skipping chown/chmod for %s (filesystem %s doesn't support ownership)", path, fsInfo.Type)
 		return nil
 	}
 
+	f, err := safefs.Run(ctx, "setperm-open", path, d.ioTimeout, func() (*os.File, error) {
+		return safefs.OpenHeldRegular(dir, name, path)
+	})
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return errNameMissing
+	case errors.Is(err, safefs.ErrNotRegular):
+		d.logger.Debug("Not setting the permissions of %s: %v", path, err)
+		return &PermissionsError{Mode: err}
+	case err != nil:
+		// As the stat before it did: a name that cannot be reached is skipped, in DEBUG.
+		d.logger.Debug("Backup files: skipping %s: %v", filepath.Base(path), err)
+		if safefs.IsAbandoned(err) {
+			// Still skipped, but the caller must know a worker may use dir later.
+			return fmt.Errorf("%w: %w", errNameMissing, err)
+		}
+		return errNameMissing
+	}
+
 	var failed PermissionsError
-
-	// Try to set ownership (bounded against a dead/stale mount).
-	if _, err := safefs.Run(ctx, "setperm-chown", path, d.ioTimeout, func() (struct{}, error) {
-		return struct{}{}, os.Chown(path, uid, gid)
-	}); err != nil {
-		d.logger.Debug("Failed to set ownership for %s (filesystem %s): %v", path, fsTypeLabel(fsInfo), err)
+	_, chownErr := safefs.Run(ctx, "setperm-chown", path, d.ioTimeout, func() (struct{}, error) {
+		return struct{}{}, heldChown(f, path, uid, gid)
+	})
+	if chownErr != nil {
+		d.logger.Debug("Failed to set ownership for %s (filesystem %s): %v", path, fsTypeLabel(fsInfo), chownErr)
 		// Continue with chmod: the mode is worth setting even when the owner is not.
-		failed.Owner = err
+		failed.Owner = chownErr
 	}
-
-	// Try to set permissions (bounded against a dead/stale mount).
-	if err := safefs.Chmod(ctx, path, mode, d.ioTimeout); err != nil {
-		d.logger.Debug("Failed to set permissions for %s (filesystem %s): %v", path, fsTypeLabel(fsInfo), err)
-		failed.Mode = err
+	_, chmodErr := safefs.Run(ctx, "setperm-chmod", path, d.ioTimeout, func() (struct{}, error) {
+		return struct{}{}, safefs.ChmodHeld(f, path, mode)
+	})
+	if chmodErr != nil {
+		d.logger.Debug("Failed to set permissions for %s (filesystem %s): %v", path, fsTypeLabel(fsInfo), chmodErr)
+		failed.Mode = chmodErr
 	}
-
+	// A worker that was abandoned may still run against /proc/self/fd/<n>: closing now
+	// would free that number for another open. f is left open: ChownHeld and ChmodHeld keep
+	// it reachable until their syscall returns, and its finalizer closes it after that.
+	if !safefs.IsAbandoned(chownErr) && !safefs.IsAbandoned(chmodErr) {
+		_, _ = safefs.Run(ctx, "setperm-close", path, d.ioTimeout, func() (struct{}, error) {
+			return struct{}{}, f.Close()
+		})
+	}
 	if failed.Owner == nil && failed.Mode == nil {
 		return nil
 	}

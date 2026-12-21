@@ -121,6 +121,10 @@ func backupFileOwnership(cfg *config.Config, logger *logging.Logger) (int, int, 
 	return uid, gid, backup.SharedArtifactFilePerm
 }
 
+// backupSetDirHeld is a test hook called once the destination folder is held, before any
+// name is opened under it.
+var backupSetDirHeld = func() {}
+
 // setBackupSetPermissions gives every file of the backup set backupFile belongs to
 // (the bundle, or the archive and its sidecars) that exists next to it the owner and
 // mode backupFileOwnership returns. warn reports a file whose owner or mode could not
@@ -129,16 +133,34 @@ func setBackupSetPermissions(ctx context.Context, cfg *config.Config, logger *lo
 	uid, gid, mode := backupFileOwnership(cfg, logger)
 	logger.Debug("Backup files: owner %d:%d, mode %o for the files of %s", uid, gid, mode, filepath.Base(backupFile))
 	timeout := fsIoTimeout(cfg)
+	// The destination may be on a share another host writes: the folder is held with O_PATH
+	// and every name is held under it without following a symlink (see SetPermissionsAt).
+	dirPath := filepath.Dir(normalizeBundleBasePath(backupFile))
+	dir, err := safefs.Run(ctx, "setperm-opendir", dirPath, timeout, func() (*os.File, error) {
+		return safefs.OpenHeldDir(dirPath)
+	})
+	if err != nil {
+		logger.Debug("Backup files: cannot open %s to set permissions: %v", dirPath, err)
+		return
+	}
+	backupSetDirHeld()
+	abandoned := false
 	for _, path := range buildBackupCandidatePaths(backupFile, true) {
-		if _, err := safefs.Stat(ctx, path, timeout); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				logger.Debug("Backup files: skipping %s: %v", filepath.Base(path), err)
-			}
-			continue
+		err := d.SetPermissionsAt(ctx, dir, filepath.Base(path), path, uid, gid, mode, fsInfo)
+		if safefs.IsAbandoned(err) {
+			abandoned = true
 		}
-		if err := d.SetPermissions(ctx, path, uid, gid, mode, fsInfo); err != nil {
+		switch {
+		case err == nil:
+		case errors.Is(err, errNameMissing):
+		default:
 			warn(path, err)
 		}
+	}
+	// A timed out worker may still openat on the folder: keep it open then; the finalizer
+	// closes it once that worker is done.
+	if !abandoned {
+		_ = dir.Close()
 	}
 }
 

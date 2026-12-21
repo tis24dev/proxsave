@@ -483,6 +483,24 @@ func GetAllCategories() []Category {
 	}
 }
 
+// cleanCategoryMatchPath cleans the part of a "./"-prefixed path after the prefix, so
+// "etc/./ssh/x" and "etc//ssh/x" compare as "etc/ssh/x". The "./" prefix, a trailing
+// "/" and a leading "/" after the prefix stay as they are.
+func cleanCategoryMatchPath(normalized string) string {
+	rest, ok := strings.CutPrefix(normalized, "./")
+	if !ok {
+		return normalized
+	}
+	cleaned := path.Clean(rest)
+	if cleaned == "." {
+		return normalized
+	}
+	if strings.HasSuffix(rest, "/") && !strings.HasSuffix(cleaned, "/") {
+		cleaned += "/"
+	}
+	return "./" + cleaned
+}
+
 // PathMatchesCategory checks if a given file path matches any path in a category
 func PathMatchesCategory(filePath string, category Category) bool {
 	// Normalize the file path
@@ -490,7 +508,7 @@ func PathMatchesCategory(filePath string, category Category) bool {
 	if !strings.HasPrefix(normalized, "./") && !strings.HasPrefix(normalized, "../") {
 		normalized = "./" + normalized
 	}
-	normalized = filepath.ToSlash(normalized)
+	normalized = cleanCategoryMatchPath(filepath.ToSlash(normalized))
 
 	for _, catPath := range category.Paths {
 		if catPath == "" {

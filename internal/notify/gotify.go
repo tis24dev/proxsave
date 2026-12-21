@@ -65,7 +65,7 @@ func NewGotifyNotifier(cfg GotifyConfig, logger *logging.Logger) (*GotifyNotifie
 	return &GotifyNotifier{
 		config: cfg,
 		logger: logger,
-		client: &http.Client{Timeout: 15 * time.Second},
+		client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: guardNotifyRedirect},
 	}, nil
 }
 
@@ -137,9 +137,9 @@ func (g *GotifyNotifier) Send(ctx context.Context, data *NotificationData) (*Not
 
 	resp, err := g.client.Do(req)
 	if err != nil {
-		// The token is in the URL query, URL-encoded inside the *url.Error;
-		// RedactSecrets masks both the raw and URL-encoded forms.
-		err = fmt.Errorf("gotify request failed: %s", logging.RedactSecrets(err.Error(), g.config.Token))
+		// The token is in the URL query; the *url.Error URL is dropped and the token
+		// masked (raw and URL-encoded) out of what remains.
+		err = fmt.Errorf("gotify request failed: %s", redactTransportError(err, g.config.Token, g.config.ServerURL))
 		g.logger.Debug("Gotify send failed (surfaced once by the notification adapter): %v", err)
 		result.Success = false
 		result.Error = err

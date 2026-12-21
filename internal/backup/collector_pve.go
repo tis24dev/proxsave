@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -20,6 +21,30 @@ import (
 
 	"github.com/tis24dev/proxsave/internal/safefs"
 )
+
+// pveStorageListLimit is the most backup files the analysis of ONE PVE storage lists
+// (all patterns together): a storage is written by hosts and guests that can plant any
+// number of matching names, and every one costs a list line and a sample. The walk of a
+// storage stops at the first file beyond it. A variable so tests can lower it.
+var pveStorageListLimit = 10000
+
+// pveSampleMinFreeBytes is the free space the working directory must keep after a sample
+// copy (small or selected backups): below it the copies of that storage stop.
+var pveSampleMinFreeBytes int64 = 1 << 30
+
+// stagingFreeBytes returns the space available to the working directory's file system.
+var stagingFreeBytes = func(ctx context.Context, dir string, timeout time.Duration) (int64, error) {
+	st, err := safefs.Statfs(ctx, dir, timeout)
+	if err != nil {
+		return 0, err
+	}
+	_, available, _ := safefs.SpaceUsageFromStatfs(st)
+	return available, nil
+}
+
+// backupOutputWrap is the writer the list and summary files of the analysis are written
+// through; a variable so a test can make the working directory run out of space.
+var backupOutputWrap = func(w io.Writer) io.Writer { return w }
 
 type pveStorageEntry struct {
 	Name    string
@@ -1627,12 +1652,17 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 		for _, w := range writers {
 			if err := w.Close(); err != nil {
 				c.logger.Debug("Failed to close writer for pattern %s: %v", w.pattern, err)
+				c.NoteStagingWriteError(err)
 			}
 		}
 	}()
 
 	var totalFiles int64
 	var totalSize int64
+	var matchedNames int64
+	// listStopped records that the walk stopped at pveStorageListLimit; samplesStopped
+	// that the sample copies stopped for lack of free space (reported once).
+	listStopped, samplesStopped := false, false
 
 	storageKey := storage.pathKey()
 
@@ -1661,6 +1691,7 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 	readPath := c.systemPath(storage.Path)
 	stack := []dirItem{{path: readPath}}
 
+walk:
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1670,6 +1701,13 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 		stack = stack[:len(stack)-1]
 
 		if c.shouldExclude(item.path) {
+			continue
+		}
+		staging, err := c.isStagingDirPath(ctx, item.path, ioTimeout)
+		if err != nil {
+			return err
+		}
+		if staging {
 			continue
 		}
 
@@ -1706,6 +1744,13 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 			if len(matchedWriters) == 0 {
 				continue
 			}
+			// A matching name counts before its stat: a name whose stat fails still
+			// costs a stat, and a writer can plant any number of them.
+			if matchedNames >= int64(pveStorageListLimit) {
+				listStopped = true
+				break walk
+			}
+			matchedNames++
 
 			info, err := safefs.Stat(ctx, fullPath, ioTimeout)
 			if err != nil {
@@ -1719,15 +1764,22 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 			for _, w := range matchedWriters {
 				if err := w.Write(fullPath, info); err != nil {
 					c.logger.Debug("Failed to log %s for pattern %s: %v", fullPath, w.pattern, err)
+					c.NoteStagingWriteError(err)
 				}
+			}
+			if spaceErr := c.StagingNoSpaceErr(); spaceErr != nil {
+				return spaceErr
 			}
 
 			totalFiles++
 			totalSize += info.Size()
 
-			if smallDir != "" && info.Size() <= c.config.MaxPVEBackupSizeBytes {
-				if err := c.copyBackupSample(ctx, fullPath, smallDir, fmt.Sprintf("small PVE backup %s", name)); err != nil {
-					c.logger.Debug("Failed to copy small backup %s: %v", fullPath, err)
+			if smallDir != "" && info.Size() <= c.config.MaxPVEBackupSizeBytes && !samplesStopped {
+				if c.sampleFitsStaging(ctx, storage, info.Size(), ioTimeout, &samplesStopped) {
+					if err := c.copyBackupSampleUpTo(ctx, fullPath, readPath, smallDir, fmt.Sprintf("small PVE backup %s", name), info.Size()); err != nil {
+						c.logger.Debug("Failed to copy small backup %s: %v", fullPath, err)
+						c.NoteStagingWriteError(err)
+					}
 				}
 			}
 			// The include pattern matches the host's path, not the prefix's. filepath.Rel
@@ -1738,15 +1790,23 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 			if rel, err := filepath.Rel(readPath, fullPath); err == nil {
 				hostPath = filepath.Join(storage.Path, rel)
 			}
-			if includeDir != "" && strings.Contains(hostPath, includePattern) {
-				if err := c.copyBackupSample(ctx, fullPath, includeDir, fmt.Sprintf("selected PVE backup %s", name)); err != nil {
-					c.logger.Debug("Failed to copy pattern backup %s: %v", fullPath, err)
+			if includeDir != "" && strings.Contains(hostPath, includePattern) && !samplesStopped {
+				if c.sampleFitsStaging(ctx, storage, info.Size(), ioTimeout, &samplesStopped) {
+					if err := c.copyBackupSampleUpTo(ctx, fullPath, readPath, includeDir, fmt.Sprintf("selected PVE backup %s", name), info.Size()); err != nil {
+						c.logger.Debug("Failed to copy pattern backup %s: %v", fullPath, err)
+						c.NoteStagingWriteError(err)
+					}
 				}
 			}
 		}
 	}
 
-	if err := c.writePatternSummary(storage, analysisDir, writers, totalFiles, totalSize); err != nil {
+	stoppedAt := 0
+	if listStopped {
+		stoppedAt = pveStorageListLimit
+	}
+	if err := c.writePatternSummaryUpTo(storage, analysisDir, writers, totalFiles, totalSize, stoppedAt); err != nil {
+		c.NoteStagingWriteError(err)
 		return err
 	}
 	for _, w := range writers {
@@ -1755,7 +1815,32 @@ func (c *Collector) collectDetailedPVEBackups(ctx context.Context, storage pveSt
 		}
 		c.logger.Info("Found %d backup files (%s) in datastore: %s", w.count, describePatternForLog(w.pattern), storage.Name)
 	}
+	if listStopped {
+		c.logger.Info("PVE storage %s: more than %d backup files, list stopped", storage.Name, pveStorageListLimit)
+	}
 	return nil
+}
+
+// sampleFitsStaging reports whether a sample of size bytes can be copied and still leave
+// pveSampleMinFreeBytes free in the working directory. The first copy that cannot sets
+// *stopped and logs it, so the storage's remaining samples are not tried. A file system
+// that cannot be measured does not stop the copies.
+func (c *Collector) sampleFitsStaging(ctx context.Context, storage pveStorageEntry, size int64, ioTimeout time.Duration, stopped *bool) bool {
+	if c.dryRun {
+		return true // nothing is copied, nothing to measure
+	}
+	free, err := stagingFreeBytes(ctx, c.tempDir, ioTimeout)
+	if err != nil {
+		c.logger.Debug("Cannot measure the free space of %s, sample copies go on: %v", c.tempDir, err)
+		return true
+	}
+	if free-size >= pveSampleMinFreeBytes {
+		return true
+	}
+	c.logger.Debug("PVE storage %s: free=%d size=%d floor=%d, sample copies stop", storage.Name, free, size, pveSampleMinFreeBytes)
+	*stopped = true
+	c.logger.Warning("PVE storage %s: backup files not copied, less than 1 GB free in %s", storage.Name, c.tempDir)
+	return false
 }
 
 func (c *Collector) newPatternWriters(storage pveStorageEntry, analysisDir string, patterns []string) []*patternWriter {
@@ -1817,7 +1902,7 @@ func newPatternWriter(storageName, storagePath, analysisDir, pattern string, dry
 	if err != nil {
 		return nil, err
 	}
-	writer := bufio.NewWriter(file)
+	writer := bufio.NewWriter(backupOutputWrap(file))
 	header := fmt.Sprintf("# PVE backup files matching pattern: %s\n# Datastore: %s (%s)\n# Generated on: %s\n# Format: permissions size date path\n\n",
 		pattern,
 		storageName,
@@ -1913,15 +1998,63 @@ func matchPattern(name, pattern string) bool {
 	return matched
 }
 
-func (c *Collector) copyBackupSample(ctx context.Context, src, destDir, description string) error {
+// isStagingDirPath reports whether path is the staging directory, however it was reached
+// (an alias, a symlinked parent, SYSTEM_ROOT_PREFIX): the two are compared as directories.
+// The stat is bounded like the rest of the walk; only its timeout is an error.
+func (c *Collector) isStagingDirPath(ctx context.Context, path string, timeout time.Duration) (bool, error) {
+	if c.tempDir == "" {
+		return false, nil
+	}
+	info, err := safefs.Stat(ctx, path, timeout)
+	if errors.Is(err, safefs.ErrTimeout) {
+		return false, err
+	}
+	if err != nil {
+		return false, nil
+	}
+	c.stagingRoot()
+	return c.stagingInfo != nil && os.SameFile(info, c.stagingInfo), nil
+}
+
+// copyBackupSample stores src under destDir at its path below readRoot, so two samples
+// with one file name never share a staging file. A symlink anywhere between destDir and
+// the sample's parent refuses the copy: it would be followed as a directory.
+func (c *Collector) copyBackupSample(ctx context.Context, src, readRoot, destDir, description string) error {
+	return c.copyBackupSampleUpTo(ctx, src, readRoot, destDir, description, -1)
+}
+
+// copyBackupSampleUpTo is copyBackupSample reading at most admitted bytes of src (the size
+// it was admitted at); a negative admitted is no limit. A file that grew past it fails and
+// leaves no copy.
+func (c *Collector) copyBackupSampleUpTo(ctx context.Context, src, readRoot, destDir, description string, admitted int64) error {
+	rel, err := filepath.Rel(readRoot, src)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("sample %s is not below %s", src, readRoot)
+	}
 	if err := c.ensureDir(destDir); err != nil {
 		return err
 	}
-	dest := filepath.Join(destDir, filepath.Base(src))
-	return c.safeCopyFile(ctx, src, dest, description)
+	dest := filepath.Join(destDir, rel)
+	cur := destDir
+	for part := range strings.SplitSeq(filepath.Dir(rel), string(os.PathSeparator)) {
+		if part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("sample %s: %s is a symlink in the backup", src, cur)
+		}
+	}
+	return c.safeCopyFileUpTo(ctx, src, dest, description, admitted)
 }
 
 func (c *Collector) writePatternSummary(storage pveStorageEntry, analysisDir string, writers []*patternWriter, totalFiles, totalSize int64) (err error) {
+	return c.writePatternSummaryUpTo(storage, analysisDir, writers, totalFiles, totalSize, 0)
+}
+
+// writePatternSummaryUpTo is writePatternSummary for a list that stopped at stoppedAt files
+// (0: it did not stop).
+func (c *Collector) writePatternSummaryUpTo(storage pveStorageEntry, analysisDir string, writers []*patternWriter, totalFiles, totalSize int64, stoppedAt int) (err error) {
 	// Skip file creation in dry-run mode
 	if c.dryRun {
 		c.logger.Debug("[DRY RUN] Would write backup summary for datastore: %s", storage.Name)
@@ -1935,7 +2068,7 @@ func (c *Collector) writePatternSummary(storage pveStorageEntry, analysisDir str
 	}
 	defer closeIntoErr(&err, file, "close PVE backup summary")
 
-	writer := bufio.NewWriter(file)
+	writer := bufio.NewWriter(backupOutputWrap(file))
 	writeSummaryf := func(format string, args ...any) error {
 		_, err := fmt.Fprintf(writer, format, args...)
 		return err
@@ -1945,6 +2078,11 @@ func (c *Collector) writePatternSummary(storage pveStorageEntry, analysisDir str
 	}
 	if err := writeSummaryf("# Path: %s\n", storage.Path); err != nil {
 		return err
+	}
+	if stoppedAt > 0 {
+		if err := writeSummaryf("# List stopped at %d files\n", stoppedAt); err != nil {
+			return err
+		}
 	}
 	if err := writeSummaryf("# Generated on: %s\n\n", time.Now().Format(time.RFC3339)); err != nil {
 		return err

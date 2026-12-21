@@ -258,22 +258,33 @@ func writeJSONAtomic(path string, v any, timeout time.Duration) error {
 
 // writeFileAtomic writes data to path atomically, the idiom of
 // internal/health/status.go: MkdirAll the parent (logDirPerm, as the run creates LOG_PATH),
-// WriteFile a ".tmp" sibling at 0o600, then Rename over the final path so a concurrent
-// reader sees either the old or the new file, never a partial one. The directory creation
-// and the write+rename are each bounded by timeout; on a timeout the worker is abandoned and
-// a stray ".tmp" may stay behind.
+// write an exclusive random ".tmp" sibling (os.CreateTemp: O_EXCL, 0o600), then Rename over
+// the final path so a concurrent reader sees either the old or the new file, never a partial
+// one. The random exclusive name matters because LOG_PATH may be on a share another host
+// writes: a symlink planted at a predictable temp name is never opened. The directory
+// creation and the write+rename are each bounded by timeout; on a timeout the worker is
+// abandoned and a stray temp may stay behind.
 func writeFileAtomic(path string, data []byte, timeout time.Duration) error {
 	dir := filepath.Dir(path)
 	if err := safefs.MkdirAll(fsCtx, dir, logDirPerm, timeout); err != nil {
 		return fmt.Errorf("create dir %s: %w", dir, err)
 	}
 	_, err := safefs.Run(fsCtx, "write", path, timeout, func() (struct{}, error) {
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+		if err != nil {
 			return struct{}{}, fmt.Errorf("write %s: %w", filepath.Base(path), err)
 		}
+		tmp := f.Name()
+		_, werr := f.Write(data)
+		if cerr := f.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr != nil {
+			_ = os.Remove(tmp)
+			return struct{}{}, fmt.Errorf("write %s: %w", filepath.Base(path), werr)
+		}
 		if err := os.Rename(tmp, path); err != nil {
-			_ = os.Remove(tmp) // best-effort cleanup so a failed rename leaves no stray ".tmp"
+			_ = os.Remove(tmp) // best-effort cleanup so a failed rename leaves no stray temp
 			return struct{}{}, fmt.Errorf("rename %s: %w", filepath.Base(path), err)
 		}
 		return struct{}{}, nil

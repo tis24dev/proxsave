@@ -37,7 +37,7 @@ func buildDiscordPayload(data *NotificationData, logger *logging.Logger) (map[st
 
 	// Build description
 	description := fmt.Sprintf("Backup completed with status: **%s** on %s",
-		data.Status.String(), data.Hostname)
+		data.Status.String(), escDiscord(data.Hostname))
 	logger.Debug("Description: %s", description)
 
 	// Build fields array
@@ -47,7 +47,7 @@ func buildDiscordPayload(data *NotificationData, logger *logging.Logger) (map[st
 	fields = append(fields,
 		map[string]any{
 			"name":   "Hostname",
-			"value":  data.Hostname,
+			"value":  escDiscord(data.Hostname),
 			"inline": true,
 		},
 		map[string]any{
@@ -71,18 +71,18 @@ func buildDiscordPayload(data *NotificationData, logger *logging.Logger) (map[st
 		},
 		map[string]any{
 			"name":   "Size",
-			"value":  data.BackupSizeHR,
+			"value":  escDiscord(data.BackupSizeHR),
 			"inline": true,
 		},
 		map[string]any{
 			"name":   "Compression",
-			"value":  fmt.Sprintf("%s (%.2f%%)", data.CompressionType, data.CompressionRatio),
+			"value":  fmt.Sprintf("%s (%.2f%%)", escDiscord(data.CompressionType), data.CompressionRatio),
 			"inline": true,
 		},
 	)
 
 	// Storage status
-	localStorage := fmt.Sprintf("%s %s", GetStorageEmoji(data.LocalStatus), data.LocalStatusSummary)
+	localStorage := fmt.Sprintf("%s %s", GetStorageEmoji(data.LocalStatus), escDiscord(data.LocalStatusSummary))
 	fields = append(fields, map[string]any{
 		"name":   "Local Storage",
 		"value":  localStorage,
@@ -90,7 +90,7 @@ func buildDiscordPayload(data *NotificationData, logger *logging.Logger) (map[st
 	})
 
 	if data.SecondaryEnabled {
-		secondaryStorage := fmt.Sprintf("%s %s", GetStorageEmoji(data.SecondaryStatus), data.SecondaryStatusSummary)
+		secondaryStorage := fmt.Sprintf("%s %s", GetStorageEmoji(data.SecondaryStatus), escDiscord(data.SecondaryStatusSummary))
 		fields = append(fields, map[string]any{
 			"name":   "Secondary Storage",
 			"value":  secondaryStorage,
@@ -99,7 +99,7 @@ func buildDiscordPayload(data *NotificationData, logger *logging.Logger) (map[st
 	}
 
 	if data.CloudEnabled {
-		cloudStorage := fmt.Sprintf("%s %s", GetStorageEmoji(data.CloudStatus), data.CloudStatusSummary)
+		cloudStorage := fmt.Sprintf("%s %s", GetStorageEmoji(data.CloudStatus), escDiscord(data.CloudStatusSummary))
 		fields = append(fields, map[string]any{
 			"name":   "Cloud Storage",
 			"value":  cloudStorage,
@@ -108,7 +108,7 @@ func buildDiscordPayload(data *NotificationData, logger *logging.Logger) (map[st
 	}
 
 	if data.PBSEnabled {
-		pbsStorage := fmt.Sprintf("%s %s", GetStorageEmoji(data.PBSStatus), data.PBSStatusSummary)
+		pbsStorage := fmt.Sprintf("%s %s", GetStorageEmoji(data.PBSStatus), escDiscord(data.PBSStatusSummary))
 		fields = append(fields, map[string]any{
 			"name":   "PBS Storage",
 			"value":  pbsStorage,
@@ -126,7 +126,7 @@ func buildDiscordPayload(data *NotificationData, logger *logging.Logger) (map[st
 
 	// Optional update information
 	if data.NewVersionAvailable && strings.TrimSpace(data.LatestVersion) != "" {
-		updateText := fmt.Sprintf("New version available: %s (current: %s)", data.LatestVersion, strings.TrimSpace(data.CurrentVersion))
+		updateText := fmt.Sprintf("New version available: %s (current: %s)", escDiscord(data.LatestVersion), escDiscord(strings.TrimSpace(data.CurrentVersion)))
 		fields = append(fields, map[string]any{
 			"name":   "Update",
 			"value":  updateText,
@@ -158,7 +158,7 @@ func buildDiscordPayload(data *NotificationData, logger *logging.Logger) (map[st
 				fmt.Fprintf(&categoriesText, "... and %d more\n", len(data.LogCategories)-5)
 				break
 			}
-			fmt.Fprintf(&categoriesText, "[%s] %s (count: %d)\n", cat.Type, cat.Label, cat.Count)
+			fmt.Fprintf(&categoriesText, "[%s] %s (count: %d)\n", escDiscordFence(cat.Type), escDiscordFence(cat.Label), cat.Count)
 		}
 		categoriesText.WriteString("```")
 
@@ -205,7 +205,7 @@ func buildSlackPayload(data *NotificationData, logger *logging.Logger) (map[stri
 		"fields": []any{
 			map[string]any{
 				"type": "mrkdwn",
-				"text": fmt.Sprintf("*Hostname:*\n%s", data.Hostname),
+				"text": fmt.Sprintf("*Hostname:*\n%s", escSlack(data.Hostname)),
 			},
 			map[string]any{
 				"type": "mrkdwn",
@@ -233,11 +233,11 @@ func buildSlackPayload(data *NotificationData, logger *logging.Logger) (map[stri
 		"fields": []any{
 			map[string]any{
 				"type": "mrkdwn",
-				"text": fmt.Sprintf("*Size:*\n%s", data.BackupSizeHR),
+				"text": fmt.Sprintf("*Size:*\n%s", escSlack(data.BackupSizeHR)),
 			},
 			map[string]any{
 				"type": "mrkdwn",
-				"text": fmt.Sprintf("*Compression:*\n%s (%.2f%%)", data.CompressionType, data.CompressionRatio),
+				"text": fmt.Sprintf("*Compression:*\n%s (%.2f%%)", escSlack(data.CompressionType), data.CompressionRatio),
 			},
 			map[string]any{
 				"type": "mrkdwn",
@@ -259,28 +259,28 @@ func buildSlackPayload(data *NotificationData, logger *logging.Logger) (map[stri
 	storageFields := []any{
 		map[string]any{
 			"type": "mrkdwn",
-			"text": fmt.Sprintf("*Local Storage:*\n%s %s", GetStorageEmoji(data.LocalStatus), data.LocalStatusSummary),
+			"text": fmt.Sprintf("*Local Storage:*\n%s %s", GetStorageEmoji(data.LocalStatus), escSlack(data.LocalStatusSummary)),
 		},
 	}
 
 	if data.SecondaryEnabled {
 		storageFields = append(storageFields, map[string]any{
 			"type": "mrkdwn",
-			"text": fmt.Sprintf("*Secondary Storage:*\n%s %s", GetStorageEmoji(data.SecondaryStatus), data.SecondaryStatusSummary),
+			"text": fmt.Sprintf("*Secondary Storage:*\n%s %s", GetStorageEmoji(data.SecondaryStatus), escSlack(data.SecondaryStatusSummary)),
 		})
 	}
 
 	if data.CloudEnabled {
 		storageFields = append(storageFields, map[string]any{
 			"type": "mrkdwn",
-			"text": fmt.Sprintf("*Cloud Storage:*\n%s %s", GetStorageEmoji(data.CloudStatus), data.CloudStatusSummary),
+			"text": fmt.Sprintf("*Cloud Storage:*\n%s %s", GetStorageEmoji(data.CloudStatus), escSlack(data.CloudStatusSummary)),
 		})
 	}
 
 	if data.PBSEnabled {
 		storageFields = append(storageFields, map[string]any{
 			"type": "mrkdwn",
-			"text": fmt.Sprintf("*PBS Storage:*\n%s %s", GetStorageEmoji(data.PBSStatus), data.PBSStatusSummary),
+			"text": fmt.Sprintf("*PBS Storage:*\n%s %s", GetStorageEmoji(data.PBSStatus), escSlack(data.PBSStatusSummary)),
 		})
 	}
 
@@ -305,7 +305,7 @@ func buildSlackPayload(data *NotificationData, logger *logging.Logger) (map[stri
 					fmt.Fprintf(&issuesText, "_... and %d more_\n", len(data.LogCategories)-5)
 					break
 				}
-				fmt.Fprintf(&issuesText, "• [%s] %s (×%d)\n", cat.Type, cat.Label, cat.Count)
+				fmt.Fprintf(&issuesText, "• [%s] %s (×%d)\n", escSlack(cat.Type), escSlack(cat.Label), cat.Count)
 			}
 		}
 
@@ -324,7 +324,7 @@ func buildSlackPayload(data *NotificationData, logger *logging.Logger) (map[stri
 			"type": "section",
 			"text": map[string]any{
 				"type": "mrkdwn",
-				"text": fmt.Sprintf("*Update:*\nNew version available: %s (current: %s)", data.LatestVersion, strings.TrimSpace(data.CurrentVersion)),
+				"text": fmt.Sprintf("*Update:*\nNew version available: %s (current: %s)", escSlack(data.LatestVersion), escSlack(strings.TrimSpace(data.CurrentVersion))),
 			},
 		})
 	}
@@ -335,7 +335,7 @@ func buildSlackPayload(data *NotificationData, logger *logging.Logger) (map[stri
 		"elements": []any{
 			map[string]any{
 				"type": "mrkdwn",
-				"text": fmt.Sprintf("ProxSave v%s", data.ScriptVersion),
+				"text": fmt.Sprintf("ProxSave v%s", escSlack(data.ScriptVersion)),
 			},
 		},
 	})
@@ -373,35 +373,35 @@ func buildTeamsPayload(data *NotificationData, logger *logging.Logger) (map[stri
 
 	// Build facts for FactSet
 	facts := []map[string]any{
-		{"title": "Hostname", "value": data.Hostname},
+		{"title": "Hostname", "value": escTeams(data.Hostname)},
 		{"title": "Status", "value": fmt.Sprintf("%s %s", statusEmoji, data.Status.String())},
 		{"title": "Date", "value": data.BackupDate.Format("2006-01-02 15:04:05")},
 		{"title": "Duration", "value": FormatDuration(data.BackupDuration)},
-		{"title": "Size", "value": data.BackupSizeHR},
+		{"title": "Size", "value": escTeams(data.BackupSizeHR)},
 		{"title": "Compression", "value": fmt.Sprintf("%s (level %d, ratio %.2f%%)",
-			data.CompressionType, data.CompressionLevel, data.CompressionRatio)},
+			escTeams(data.CompressionType), data.CompressionLevel, data.CompressionRatio)},
 		{"title": "Files Included", "value": fmt.Sprintf("%d", data.FilesIncluded)},
-		{"title": "Local Storage", "value": fmt.Sprintf("%s %s", GetStorageEmoji(data.LocalStatus), data.LocalStatusSummary)},
+		{"title": "Local Storage", "value": fmt.Sprintf("%s %s", GetStorageEmoji(data.LocalStatus), escTeams(data.LocalStatusSummary))},
 	}
 
 	if data.SecondaryEnabled {
 		facts = append(facts, map[string]any{
 			"title": "Secondary Storage",
-			"value": fmt.Sprintf("%s %s", GetStorageEmoji(data.SecondaryStatus), data.SecondaryStatusSummary),
+			"value": fmt.Sprintf("%s %s", GetStorageEmoji(data.SecondaryStatus), escTeams(data.SecondaryStatusSummary)),
 		})
 	}
 
 	if data.CloudEnabled {
 		facts = append(facts, map[string]any{
 			"title": "Cloud Storage",
-			"value": fmt.Sprintf("%s %s", GetStorageEmoji(data.CloudStatus), data.CloudStatusSummary),
+			"value": fmt.Sprintf("%s %s", GetStorageEmoji(data.CloudStatus), escTeams(data.CloudStatusSummary)),
 		})
 	}
 
 	if data.PBSEnabled {
 		facts = append(facts, map[string]any{
 			"title": "PBS Storage",
-			"value": fmt.Sprintf("%s %s", GetStorageEmoji(data.PBSStatus), data.PBSStatusSummary),
+			"value": fmt.Sprintf("%s %s", GetStorageEmoji(data.PBSStatus), escTeams(data.PBSStatusSummary)),
 		})
 	}
 
@@ -415,7 +415,7 @@ func buildTeamsPayload(data *NotificationData, logger *logging.Logger) (map[stri
 	if data.NewVersionAvailable && strings.TrimSpace(data.LatestVersion) != "" {
 		facts = append(facts, map[string]any{
 			"title": "Update",
-			"value": fmt.Sprintf("New version available: %s (current: %s)", data.LatestVersion, strings.TrimSpace(data.CurrentVersion)),
+			"value": fmt.Sprintf("New version available: %s (current: %s)", escTeams(data.LatestVersion), escTeams(strings.TrimSpace(data.CurrentVersion))),
 		})
 	}
 
@@ -431,7 +431,7 @@ func buildTeamsPayload(data *NotificationData, logger *logging.Logger) (map[stri
 		},
 		map[string]any{
 			"type":  "TextBlock",
-			"text":  fmt.Sprintf("Backup completed with status: **%s** on %s", data.Status.String(), data.Hostname),
+			"text":  fmt.Sprintf("Backup completed with status: **%s** on %s", data.Status.String(), escTeams(data.Hostname)),
 			"wrap":  true,
 			"style": "default",
 		},
@@ -451,7 +451,7 @@ func buildTeamsPayload(data *NotificationData, logger *logging.Logger) (map[stri
 				fmt.Fprintf(&categoriesText, "_... and %d more_", len(data.LogCategories)-5)
 				break
 			}
-			fmt.Fprintf(&categoriesText, "• [%s] %s (×%d)\n\n", cat.Type, cat.Label, cat.Count)
+			fmt.Fprintf(&categoriesText, "• [%s] %s (×%d)\n\n", escTeams(cat.Type), escTeams(cat.Label), cat.Count)
 		}
 
 		body = append(body, map[string]any{
@@ -666,4 +666,31 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max-1]) + "…"
+}
+
+// escSlack makes a dynamic value literal text in Slack mrkdwn: & < > are the only
+// characters Slack parses (<!channel>, <!here>, <url|text> links), and its own entities
+// are the way to show them.
+func escSlack(s string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+}
+
+// escDiscord makes a dynamic value literal text in an embed field or description: no
+// masked link [text](url), no <...> mention or autolink. A backslash is escaped first so
+// a value cannot cancel the escape of the next character.
+func escDiscord(s string) string {
+	return strings.NewReplacer(`\`, `\\`, "[", `\[`, "]", `\]`, "<", `\<`).Replace(s)
+}
+
+// escDiscordFence makes a dynamic value safe inside a ``` fence, where a backslash
+// escapes nothing: a backtick is shown as the look-alike U+02CB so the value can never
+// close the fence and let the rest of the text render as markdown.
+func escDiscordFence(s string) string {
+	return strings.ReplaceAll(s, "`", "\u02cb")
+}
+
+// escTeams makes a dynamic value literal text in an Adaptive Card TextBlock or FactSet,
+// which render a markdown subset: no [text](url) link.
+func escTeams(s string) string {
+	return strings.NewReplacer(`\`, `\\`, "[", `\[`, "]", `\]`).Replace(s)
 }

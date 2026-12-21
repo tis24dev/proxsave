@@ -22,6 +22,7 @@ import (
 	"github.com/tis24dev/proxsave/internal/input"
 	"github.com/tis24dev/proxsave/internal/logging"
 	"github.com/tis24dev/proxsave/internal/safeexec"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -136,8 +137,55 @@ func promptPathSelection(ctx context.Context, reader *bufio.Reader, options []de
 	}
 }
 
-func inspectBundleManifest(bundlePath string) (manifest *backup.Manifest, err error) {
-	file, err := restoreFS.Open(bundlePath)
+// errBundleEntryNotPlain is the cause of a bundle entry that is not a plain regular file.
+// A bundle holds three of those, written by ProxSave; a sparse entry (GNU or PAX) or a
+// link, device or FIFO is something else, and a sparse one reports a size that no bytes
+// of the bundle back.
+var errBundleEntryNotPlain = errors.New("not a plain regular file")
+
+// checkBundleEntry refuses a bundle entry that is not a plain regular file.
+func checkBundleEntry(hdr *tar.Header) error {
+	if hdr.Typeflag != tar.TypeReg {
+		return fmt.Errorf("bundle entry %q: %w", hdr.Name, errBundleEntryNotPlain)
+	}
+	for key := range hdr.PAXRecords {
+		if strings.HasPrefix(key, "GNU.sparse.") {
+			return fmt.Errorf("bundle entry %q: %w", hdr.Name, errBundleEntryNotPlain)
+		}
+	}
+	return nil
+}
+
+// isBundleManifestName reports whether a bundle entry is the manifest.
+func isBundleManifestName(name string) bool {
+	return strings.HasSuffix(name, ".metadata") || strings.HasSuffix(name, ".manifest.json")
+}
+
+// readBundleManifestEntry reads the manifest entry of a bundle: its declared size is
+// refused above the cap before anything is read, and the read itself stops at the cap.
+func readBundleManifestEntry(tr *tar.Reader, hdr *tar.Header) ([]byte, error) {
+	if hdr.Size > backup.MaxManifestBytes {
+		return nil, fmt.Errorf("manifest entry %q: %w (%d bytes)", hdr.Name, safefs.ErrTooLarge, backup.MaxManifestBytes)
+	}
+	return safefs.ReadAllCapped(tr, backup.MaxManifestBytes)
+}
+
+// openRestoreRegular opens a file of a backup folder (a share another host can write to)
+// for reading: regular files only, never followed, never a blocking open, and bounded by
+// timeout (FS_IO_TIMEOUT; 0 is unbounded).
+func openRestoreRegular(path string, timeout time.Duration) (*os.File, error) {
+	open := restoreFS.OpenFile
+	return safefs.Run(context.Background(), "open backup file", path, timeout, func() (*os.File, error) {
+		return safefs.OpenRegularVia(open, path, os.O_RDONLY, 0)
+	})
+}
+
+func inspectBundleManifest(bundlePath string) (*backup.Manifest, error) {
+	return inspectBundleManifestWithin(bundlePath, 0)
+}
+
+func inspectBundleManifestWithin(bundlePath string, timeout time.Duration) (manifest *backup.Manifest, err error) {
+	file, err := openRestoreRegular(bundlePath, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("open bundle: %w", err)
 	}
@@ -155,8 +203,11 @@ func inspectBundleManifest(bundlePath string) (manifest *backup.Manifest, err er
 		if hdr.FileInfo().IsDir() {
 			continue
 		}
-		if strings.HasSuffix(hdr.Name, ".metadata") || strings.HasSuffix(hdr.Name, ".manifest.json") {
-			data, err := io.ReadAll(tr)
+		if err := checkBundleEntry(hdr); err != nil {
+			return nil, err
+		}
+		if isBundleManifestName(hdr.Name) {
+			data, err := readBundleManifestEntry(tr, hdr)
 			if err != nil {
 				return nil, fmt.Errorf("read manifest entry: %w", err)
 			}
@@ -190,6 +241,8 @@ func inspectRcloneBundleManifest(ctx context.Context, remotePath string, logger 
 	if err != nil {
 		return nil, fmt.Errorf("prepare rclone cat: %w", err)
 	}
+	// A stopped rclone whose pipe is still held open must not keep Wait waiting.
+	safeexec.ApplyWaitDelay(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("open rclone stream: %w", err)
@@ -212,20 +265,29 @@ func inspectRcloneBundleManifest(ctx context.Context, remotePath string, logger 
 			break
 		}
 		if err != nil {
+			cancel()
 			_ = cmd.Wait()
 			return nil, fmt.Errorf("read bundle from remote: %w", err)
 		}
 		if hdr.FileInfo().IsDir() {
 			continue
 		}
-		if strings.HasSuffix(hdr.Name, ".metadata") || strings.HasSuffix(hdr.Name, ".manifest.json") {
-			data, err := io.ReadAll(tr)
+		if err := checkBundleEntry(hdr); err != nil {
+			// rclone is stopped before Wait: it would block on a pipe nobody reads.
+			cancel()
+			_ = cmd.Wait()
+			return nil, err
+		}
+		if isBundleManifestName(hdr.Name) {
+			data, err := readBundleManifestEntry(tr, hdr)
 			if err != nil {
+				cancel()
 				_ = cmd.Wait()
 				return nil, fmt.Errorf("read manifest entry from remote: %w", err)
 			}
 			var m backup.Manifest
 			if err := json.Unmarshal(data, &m); err != nil {
+				cancel()
 				_ = cmd.Wait()
 				return nil, fmt.Errorf("parse manifest from remote: %w", err)
 			}
@@ -265,6 +327,26 @@ func inspectRcloneBundleManifest(ctx context.Context, remotePath string, logger 
 	return manifest, nil
 }
 
+// cappedWriter keeps what it is given up to limit bytes; the first write past the cap is
+// refused and calls stop, so a source that never ends is not read on.
+type cappedWriter struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+	stop     context.CancelFunc
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.limit {
+		w.overflow = true
+		w.stop()
+		return 0, safefs.ErrTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+func (w *cappedWriter) Bytes() []byte { return w.buf.Bytes() }
+
 // inspectRcloneMetadataManifest reads a sidecar metadata file from an rclone
 // remote by streaming it through "rclone cat" and parsing it as either the
 // JSON manifest format or the legacy KEY=VALUE format.
@@ -273,7 +355,10 @@ func inspectRcloneMetadataManifest(ctx context.Context, remoteMetadataPath, remo
 	defer func() { done(err) }()
 	logging.DebugStep(logger, "inspect rclone metadata manifest", "executing: rclone cat %s", remoteMetadataPath)
 
-	cmd, err := safeexec.CommandContext(ctx, "rclone", "cat", remoteMetadataPath)
+	// A remote object that never ends is read up to the manifest cap, then rclone is stopped.
+	catCtx, stopCat := context.WithCancel(ctx)
+	defer stopCat()
+	cmd, err := safeexec.CommandContext(catCtx, "rclone", "cat", remoteMetadataPath)
 	if err != nil {
 		return nil, fmt.Errorf("prepare rclone metadata cat: %w", err)
 	}
@@ -298,14 +383,18 @@ func inspectRcloneMetadataManifest(ctx context.Context, remoteMetadataPath, remo
 	// legacy KEY=VALUE branch below and yields a manifest carrying only ArchivePath,
 	// with no checksum. The legacy branch itself stays: it is a real older format,
 	// and what changes is only that valid JSON no longer reaches it.
-	var stdout, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdout
+	var stderrBuf bytes.Buffer
+	stdout := &cappedWriter{limit: backup.MaxManifestBytes, stop: stopCat}
+	cmd.Stdout = stdout
 	cmd.Stderr = &stderrBuf
 	if err := cmd.Run(); err != nil {
+		if stdout.overflow {
+			return nil, fmt.Errorf("rclone cat %s: output %w (%d bytes)", remoteMetadataPath, safefs.ErrTooLarge, backup.MaxManifestBytes)
+		}
 		// The reason is on stderr; the error path is a transcript, so both streams are
 		// reported here.
 		return nil, fmt.Errorf("rclone cat %s failed: %w (output: %s)", remoteMetadataPath, err,
-			strings.TrimSpace(stderrBuf.String()+"\n"+stdout.String()))
+			strings.TrimSpace(stderrBuf.String()+"\n"+string(stdout.Bytes())))
 	}
 	if noise := strings.TrimSpace(stderrBuf.String()); noise != "" {
 		logDebug(logger, "rclone cat %s wrote to stderr while succeeding: %s", remoteMetadataPath, noise)
@@ -316,12 +405,18 @@ func inspectRcloneMetadataManifest(ctx context.Context, remoteMetadataPath, remo
 	}
 
 	var parsed backup.Manifest
-	if err := json.Unmarshal(data, &parsed); err == nil {
+	jsonErr := json.Unmarshal(data, &parsed)
+	if jsonErr == nil {
 		manifest = &parsed
 		if strings.TrimSpace(manifest.ArchivePath) == "" {
 			manifest.ArchivePath = remoteArchivePath
 		}
 		return manifest, nil
+	}
+	// A payload that opens with a brace is JSON, as in backup.LoadManifest: a broken one is
+	// an error and never a legacy file with empty fields.
+	if backup.IsJSONPayload(data) {
+		return nil, backup.NewManifestParseError(fmt.Sprintf("failed to parse manifest as JSON (%v)", jsonErr))
 	}
 
 	// Legacy KEY=VALUE format (best-effort, without archive stat/checksum).
@@ -516,13 +611,25 @@ func sanitizeBundleEntryName(name string) (string, error) {
 }
 
 func extractBundleToWorkdirWithLogger(bundlePath, workDir string, logger *logging.Logger) (staged stagedFiles, err error) {
+	return extractBundleToWorkdirWithinTimeout(bundlePath, workDir, logger, 0)
+}
+
+func extractBundleToWorkdirWithinTimeout(bundlePath, workDir string, logger *logging.Logger, timeout time.Duration) (staged stagedFiles, err error) {
 	done := logging.DebugStart(logger, "extract bundle", "bundle=%s workdir=%s", bundlePath, workDir)
 	defer func() { done(err) }()
-	file, err := restoreFS.Open(bundlePath)
+	file, err := openRestoreRegular(bundlePath, timeout)
 	if err != nil {
 		return stagedFiles{}, fmt.Errorf("open bundle: %w", err)
 	}
 	defer closeIntoErr(&err, file, "close bundle")
+
+	// What the entries declare has to fit in the bundle itself: a sparse entry declares
+	// a size that no bytes of the bundle back, and it would be written out in full.
+	bundleSize := int64(-1)
+	if info, statErr := file.Stat(); statErr == nil {
+		bundleSize = info.Size()
+	}
+	var declared int64
 
 	tr := tar.NewReader(file)
 	extracted := 0
@@ -537,6 +644,19 @@ func extractBundleToWorkdirWithLogger(bundlePath, workDir string, logger *loggin
 		}
 		if hdr.FileInfo().IsDir() {
 			continue
+		}
+		if err := checkBundleEntry(hdr); err != nil {
+			return stagedFiles{}, err
+		}
+		if isBundleManifestName(hdr.Name) && hdr.Size > backup.MaxManifestBytes {
+			return stagedFiles{}, fmt.Errorf("manifest entry %q: %w (%d bytes)", hdr.Name, safefs.ErrTooLarge, backup.MaxManifestBytes)
+		}
+		if strings.HasSuffix(hdr.Name, ".sha256") && hdr.Size > checksumFileReadLimit {
+			return stagedFiles{}, fmt.Errorf("checksum entry %q: %w (%d bytes)", hdr.Name, safefs.ErrTooLarge, checksumFileReadLimit)
+		}
+		declared += hdr.Size
+		if bundleSize >= 0 && declared > bundleSize {
+			return stagedFiles{}, fmt.Errorf("bundle entries declare %d bytes, more than the %d the bundle holds", declared, bundleSize)
 		}
 
 		safeName, err := sanitizeBundleEntryName(hdr.Name)
@@ -626,6 +746,22 @@ func rcloneCopyTo(ctx context.Context, remotePath, localPath string, showProgres
 	return cmd.Run()
 }
 
+// boundedSourceStat stats a path on the backup source (BACKUP_PATH or SECONDARY_PATH, which
+// may be a dead network mount) bounded by timeout; timeout <= 0 stats inline.
+func boundedSourceStat(ctx context.Context, path string, timeout time.Duration) (os.FileInfo, error) {
+	// restoreFS is read here, not in the worker, which can outlive a timeout.
+	fs := restoreFS
+	return safefs.Run(ctx, "stat", path, timeout, func() (os.FileInfo, error) {
+		return fs.Stat(path)
+	})
+}
+
+// sourceStatAborted reports a stat that did not answer (timeout or cancelled context). Any
+// other stat error is left to the copy that follows, which reports it with its own cause.
+func sourceStatAborted(err error) bool {
+	return errors.Is(err, safefs.ErrTimeout) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func copyRawArtifactsToWorkdirWithLogger(ctx context.Context, cand *backupCandidate, workDir string, logger *logging.Logger, timeout time.Duration) (staged stagedFiles, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -669,10 +805,18 @@ func copyRawArtifactsToWorkdirWithLogger(ctx context.Context, cand *backupCandid
 		if err := rcloneCopyTo(ctx, cand.RawMetadataPath, metadataDest, false); err != nil {
 			return stagedFiles{}, fmt.Errorf("rclone download metadata: %w", err)
 		}
+		if info, statErr := restoreFS.Stat(metadataDest); statErr == nil && info.Size() > backup.MaxManifestBytes {
+			_ = restoreFS.Remove(metadataDest)
+			return stagedFiles{}, fmt.Errorf("rclone download metadata: %w (%d bytes)", safefs.ErrTooLarge, backup.MaxManifestBytes)
+		}
 		if cand.RawChecksumPath != "" && checksumDest != "" {
 			logging.DebugStep(logger, "stage raw artifacts", "download checksum to %s", checksumDest)
 			if err := rcloneCopyTo(ctx, cand.RawChecksumPath, checksumDest, false); err != nil {
 				logWarning(logger, "Failed to download checksum %s: %v", cand.RawChecksumPath, err)
+				checksumDest = ""
+			} else if info, statErr := restoreFS.Stat(checksumDest); statErr == nil && info.Size() > checksumFileReadLimit {
+				_ = restoreFS.Remove(checksumDest)
+				logWarning(logger, "Failed to download checksum %s: %v", cand.RawChecksumPath, fmt.Errorf("%w (%d bytes)", safefs.ErrTooLarge, checksumFileReadLimit))
 				checksumDest = ""
 			}
 		}
@@ -682,12 +826,28 @@ func copyRawArtifactsToWorkdirWithLogger(ctx context.Context, cand *backupCandid
 			return stagedFiles{}, fmt.Errorf("copy archive: %w", err)
 		}
 		logging.DebugStep(logger, "stage raw artifacts", "copy metadata to %s", metadataDest)
+		info, statErr := boundedSourceStat(ctx, cand.RawMetadataPath, timeout)
+		if sourceStatAborted(statErr) {
+			return stagedFiles{}, fmt.Errorf("copy metadata: %w", statErr)
+		}
+		if statErr == nil && info.Size() > backup.MaxManifestBytes {
+			return stagedFiles{}, fmt.Errorf("copy metadata: %w (%d bytes)", safefs.ErrTooLarge, backup.MaxManifestBytes)
+		}
 		if err := copyFileBounded(ctx, restoreFS, cand.RawMetadataPath, metadataDest, timeout); err != nil {
 			return stagedFiles{}, fmt.Errorf("copy metadata: %w", err)
 		}
 		if cand.RawChecksumPath != "" && checksumDest != "" {
 			logging.DebugStep(logger, "stage raw artifacts", "copy checksum to %s", checksumDest)
-			if err := copyFileBounded(ctx, restoreFS, cand.RawChecksumPath, checksumDest, timeout); err != nil {
+			var err error
+			info, statErr := boundedSourceStat(ctx, cand.RawChecksumPath, timeout)
+			if sourceStatAborted(statErr) {
+				err = statErr
+			} else if statErr == nil && info.Size() > checksumFileReadLimit {
+				err = fmt.Errorf("%w (%d bytes)", safefs.ErrTooLarge, checksumFileReadLimit)
+			} else {
+				err = copyFileBounded(ctx, restoreFS, cand.RawChecksumPath, checksumDest, timeout)
+			}
+			if err != nil {
 				logWarning(logger, "Failed to copy checksum %s: %v", cand.RawChecksumPath, err)
 				checksumDest = ""
 			}

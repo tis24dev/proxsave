@@ -106,7 +106,7 @@ func preparePlainBundleCommon(ctx context.Context, cand *backupCandidate, versio
 	switch cand.Source {
 	case sourceBundle:
 		logger.Info("Extracting bundle %s", filepath.Base(cand.BundlePath))
-		staged, err = extractBundleToWorkdirWithLogger(cand.BundlePath, workDir, logger)
+		staged, err = extractBundleToWorkdirWithinTimeout(cand.BundlePath, workDir, logger, timeout)
 	case sourceRaw:
 		logger.Info("Staging raw artifacts for %s", filepath.Base(cand.RawArchivePath))
 		staged, err = copyRawArtifactsToWorkdirWithLogger(ctx, cand, workDir, logger, timeout)

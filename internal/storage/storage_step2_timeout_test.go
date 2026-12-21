@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -24,22 +26,24 @@ func TestSecondaryCopyFileMidStreamWedge(t *testing.T) {
 		t.Skipf("mkfifo unsupported: %v", err)
 	}
 
-	releaseWriter := make(chan struct{})
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
-		w, err := os.OpenFile(fifo, os.O_WRONLY, 0)
-		if err != nil {
-			return
-		}
-		defer func() { _ = w.Close() }()
-		_, _ = w.Write([]byte("first chunk delivered, then the mount wedges"))
-		<-releaseWriter // keep the write end open (no EOF) so the next Read blocks
-	}()
-	t.Cleanup(func() {
-		close(releaseWriter)
-		<-writerDone
-	})
+	// The source is a FIFO stood in for a wedged mount; the production open refuses a
+	// FIFO, so the open seam hands it over read-only, as production opens. w keeps the
+	// write side open so that open does not block, the first chunk is there, and the next
+	// read does not see EOF. Closing w in the cleanup gives EOF to the abandoned read, so
+	// its goroutine ends instead of living until the end of go test.
+	w, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	if _, err := w.Write([]byte("first chunk delivered, then the mount wedges")); err != nil {
+		t.Fatal(err)
+	}
+	prevOpen := secondaryOpenSource
+	t.Cleanup(func() { secondaryOpenSource = prevOpen })
+	secondaryOpenSource = func(path string, _ int, _ os.FileMode) (*os.File, error) {
+		return os.OpenFile(path, os.O_RDONLY, 0)
+	}
 
 	cfg := &config.Config{SecondaryEnabled: true, SecondaryPath: dir, FsIoTimeoutSeconds: 1}
 	s, err := NewSecondaryStorage(cfg, newTestLogger(), "")
@@ -61,6 +65,24 @@ func TestSecondaryCopyFileMidStreamWedge(t *testing.T) {
 	if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
 		t.Fatalf("dst must not exist after a stalled copy; stat err = %v", statErr)
 	}
+
+	// The abandoned copy still reads the FIFO. Closing the write side is the EOF that
+	// ends it: with a read-write source it holds the FIFO open for writing itself and
+	// never gets one.
+	_ = w.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for abandonedCopyAlive() {
+		if time.Now().After(deadline) {
+			t.Fatal("the abandoned copy is still reading the FIFO after its write side was closed")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// abandonedCopyAlive reports whether a goroutine of safefs.CopyBounded is still running.
+func abandonedCopyAlive() bool {
+	buf := make([]byte, 1<<20)
+	return strings.Contains(string(buf[:runtime.Stack(buf, true)]), "safefs.CopyBounded.")
 }
 
 // A healthy multi-chunk copy must still succeed byte-for-byte with the bounded

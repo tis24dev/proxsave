@@ -33,6 +33,16 @@ func (f *blockingFS) Open(p string) (*os.File, error) {
 	return f.osFS.Open(p)
 }
 
+// OpenFile is how the dispatch opens the source log (O_NOFOLLOW, regular check), so a
+// dead mount on the source blocks here.
+func (f *blockingFS) OpenFile(p string, flag int, m os.FileMode) (*os.File, error) {
+	if f.blockOpen {
+		<-f.park
+		return nil, errBlockReleased
+	}
+	return f.osFS.OpenFile(p, flag, m)
+}
+
 func (f *blockingFS) MkdirAll(p string, m os.FileMode) error {
 	if f.blockMkdir {
 		<-f.park
@@ -122,7 +132,7 @@ func TestDispatchLogFileCloudSourceProbeTimeout(t *testing.T) {
 	logger := logging.New(types.LogLevelInfo, false)
 	logger.SetOutput(&buf)
 	cfg := &config.Config{CloudEnabled: true, CloudLogPath: "/logs", CloudRemote: "remote", FsIoTimeoutSeconds: 1}
-	o := &Orchestrator{logger: logger, cfg: cfg, fs: &blockingFS{blockStat: true, park: park}}
+	o := &Orchestrator{logger: logger, cfg: cfg, fs: &blockingFS{blockOpen: true, park: park}}
 
 	src := writeSrcLog(t)
 	runDispatchWithWatchdog(t, o, src)
@@ -238,6 +248,10 @@ type logStatDeniedFS struct{ osFS }
 
 func (logStatDeniedFS) Stat(p string) (os.FileInfo, error) {
 	return nil, &os.PathError{Op: "stat", Path: p, Err: os.ErrPermission}
+}
+
+func (logStatDeniedFS) OpenFile(p string, _ int, _ os.FileMode) (*os.File, error) {
+	return nil, &os.PathError{Op: "open", Path: p, Err: os.ErrPermission}
 }
 
 func TestDispatchLogFileCloudSourceStatError(t *testing.T) {

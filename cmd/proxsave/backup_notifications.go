@@ -4,8 +4,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tis24dev/proxsave/internal/block"
 	"github.com/tis24dev/proxsave/internal/config"
@@ -47,12 +51,95 @@ func registerNotificationSecrets(logger *logging.Logger, cfg *config.Config) {
 	logger.RegisterSecret(cfg.TelegramBotToken)
 	logger.RegisterSecret(cfg.TelegramNotifySecret)
 	logger.RegisterSecret(cfg.GotifyToken)
+	registerURLComponentSecrets(logger, cfg.GotifyServerURL)
 	if cfg.WebhookEnabled {
 		for _, ep := range cfg.BuildWebhookConfig().Endpoints {
 			logger.RegisterSecret(ep.URL)
+			registerURLComponentSecrets(logger, ep.URL)
 			logger.RegisterSecret(ep.Auth.Token)
 			logger.RegisterSecret(ep.Auth.Secret)
 			logger.RegisterSecret(ep.Auth.Pass)
+			// A custom header value is a credential whatever the header is called, but
+			// only what looks like one is registered ("ProxSave" or "production" must stay
+			// readable): what follows a known auth scheme always, a plain value when it
+			// looks like a credential.
+			for _, value := range ep.Headers {
+				if rest := afterAuthScheme(value); rest != "" {
+					logger.RegisterSecret(rest)
+				}
+				if looksLikeCredential(value) {
+					logger.RegisterSecret(value)
+				}
+			}
+		}
+	}
+}
+
+// authSchemes are the credential schemes a header value may start with.
+var authSchemes = []string{"bearer", "basic", "token", "digest", "apikey"}
+
+// afterAuthScheme returns what follows a leading auth scheme and a space in v
+// (case-insensitive), or "" when v does not start with one.
+func afterAuthScheme(v string) string {
+	v = strings.TrimSpace(v)
+	scheme, rest, ok := strings.Cut(v, " ")
+	if !ok || !slices.Contains(authSchemes, strings.ToLower(scheme)) {
+		return ""
+	}
+	return strings.TrimSpace(rest)
+}
+
+// looksLikeCredential reports whether a path segment, query value, user name or header
+// value is shaped like a token: at least 15 characters (a Gotify app token), with both
+// letters and digits.
+// Ordinary words ("backup", "storage", "ProxSave") are not, so they stay readable in the
+// log lines that happen to contain them.
+func looksLikeCredential(s string) bool {
+	if utf8.RuneCountInString(s) < 15 {
+		return false
+	}
+	var letter, digit bool
+	for _, r := range s {
+		switch {
+		case unicode.IsLetter(r):
+			letter = true
+		case unicode.IsDigit(r):
+			digit = true
+		}
+	}
+	return letter && digit
+}
+
+// registerURLComponentSecrets registers the parts of a webhook or Gotify URL that can be
+// the credential, each as a whole value: the password of the user info always, and every
+// path segment, query value and user name that looks like a credential. The whole URL
+// (registered by the caller) only matches the text as configured, not as an error
+// re-serializes it.
+func registerURLComponentSecrets(logger *logging.Logger, rawURL string) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	register := func(v string) {
+		if looksLikeCredential(v) {
+			logger.RegisterSecret(v)
+		}
+	}
+	if u.User != nil {
+		register(u.User.Username())
+		if password, ok := u.User.Password(); ok {
+			logger.RegisterSecret(password)
+		}
+	}
+	for seg := range strings.SplitSeq(u.Path, "/") {
+		register(seg)
+	}
+	for seg := range strings.SplitSeq(u.EscapedPath(), "/") {
+		register(seg)
+	}
+	for _, values := range u.Query() {
+		for _, v := range values {
+			register(v)
 		}
 	}
 }

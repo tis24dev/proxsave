@@ -404,6 +404,42 @@ func runLogLocation(args *cli.Args, cfg *config.Config) (dir, prefix string) {
 	return cfg.LogPath, "backup"
 }
 
+// runLogDirChecked is a test hook called once the run log folder has been checked.
+var runLogDirChecked = func() {}
+
+// ensureRunLogDir creates the folder of the run log. A daemon command's folder is
+// LOG_PATH/daemon by default, and LOG_PATH may be on a share another host writes: there
+// "daemon" is resolved from held descriptors (safefs.ResolveHeldChild) with the rule of the
+// permission pass. A link the operator made on a local filesystem is followed; a link on a
+// network or FUSE filesystem that leads to another device is refused. Only "daemon" is
+// judged, links in LOG_PATH itself are the operator's configuration. The directory that was
+// checked is returned held open, so the log is created in that very directory (the caller
+// closes it). Any other folder resolves as it always did: no held directory is returned.
+// logDir is compared as cleaned, because DAEMON_LOG_PATH is stored as typed. Every step is
+// bounded by FS_IO_TIMEOUT.
+func ensureRunLogDir(rt *appRuntime, logDir string) (*os.File, error) {
+	timeout := fsIoTimeoutDuration(rt.cfg)
+	if filepath.Clean(logDir) != filepath.Join(rt.cfg.LogPath, "daemon") {
+		return nil, safefs.MkdirAll(rt.ctx, logDir, defaultDirPerm, timeout)
+	}
+	if err := safefs.MkdirAll(rt.ctx, rt.cfg.LogPath, defaultDirPerm, timeout); err != nil {
+		return nil, err
+	}
+	held, err := safefs.Run(rt.ctx, "opendir", logDir, timeout, func() (*safefs.HeldDir, error) {
+		return safefs.ResolveHeldChild(rt.cfg.LogPath, "daemon", defaultDirPerm)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if held.LeavesShare {
+		logging.Debug("Run log folder: %s goes through a symlink on a shared filesystem and resolves to %s, on another device than the directory that holds the link", logDir, held.Real)
+		held.Close()
+		return nil, fmt.Errorf("symlink to %s, outside the share", held.Real)
+	}
+	runLogDirChecked()
+	return held.File, nil
+}
+
 func initializeRunLogFile(rt *appRuntime) {
 	rt.hostname = resolveHostname()
 	rt.startTime = rt.deps.now()
@@ -417,15 +453,25 @@ func initializeRunLogFile(rt *appRuntime) {
 	logFilePath := filepath.Join(logDir, logFileName)
 	// Bounded so a dead/stale LOG_PATH mount cannot wedge the run here, before the
 	// security preflight even starts, in an uninterruptible syscall.
-	if err := safefs.MkdirAll(rt.ctx, logDir, defaultDirPerm, fsIoTimeoutDuration(rt.cfg)); err != nil {
+	heldDir, err := ensureRunLogDir(rt, logDir)
+	if err != nil {
 		logging.Warning("Failed to create log directory %s: %v", logDir, err)
 		return
+	}
+	if heldDir != nil {
+		defer func() { _ = heldDir.Close() }()
 	}
 	// Bound the log-file open/write/close on the run logger so a dead/stale LOG_PATH
 	// mount cannot wedge the run (the open here, or any later O_SYNC write under the
 	// logger mutex). Session loggers (local /tmp) keep the unbounded default.
 	rt.logger.SetIOTimeout(fsIoTimeoutDuration(rt.cfg))
-	if err := rt.logger.OpenLogFile(logFilePath); err != nil {
+	var openErr error
+	if heldDir != nil {
+		openErr = rt.logger.OpenLogFileIn(heldDir, logFilePath)
+	} else {
+		openErr = rt.logger.OpenLogFile(logFilePath)
+	}
+	if err := openErr; err != nil {
 		logging.Warning("Failed to open log file %s: %v", logFilePath, err)
 		return
 	}

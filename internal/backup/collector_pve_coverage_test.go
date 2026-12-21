@@ -888,7 +888,7 @@ func TestPVEStorageFormattingParsingAndPatternEdges(t *testing.T) {
 	if err := os.WriteFile(destBase, []byte("x"), 0o644); err != nil {
 		t.Fatalf("write destBase: %v", err)
 	}
-	if err := collector.copyBackupSample(context.Background(), outside, filepath.Join(destBase, "samples"), "sample"); err == nil {
+	if err := collector.copyBackupSample(context.Background(), outside, filepath.Dir(outside), filepath.Join(destBase, "samples"), "sample"); err == nil {
 		t.Fatal("expected copyBackupSample ensureDir failure")
 	}
 }
@@ -929,6 +929,8 @@ func TestCollectDetailedPVEBackupsAdditionalEdges(t *testing.T) {
 		cfg.MaxPVEBackupSizeBytes = 1024
 		cfg.PVEBackupIncludePattern = "backup"
 		collector := NewCollector(newTestLogger(), cfg, tempFile, "pve", false)
+		// The copies must be tried for their directory to fail: free space is not the host's.
+		fakeFree(t, 1<<50)
 		if err := collector.collectDetailedPVEBackups(context.Background(), pveStorageEntry{Name: "local", Path: storagePath}, t.TempDir(), 0); err != nil {
 			t.Fatalf("collectDetailedPVEBackups sample dir failure: %v", err)
 		}

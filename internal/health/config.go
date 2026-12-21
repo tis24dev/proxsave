@@ -127,6 +127,11 @@ func fetchConfig(ctx context.Context, client *http.Client, serverAPIHost, server
 	return cfg, err
 }
 
+// PingURLGate is the gate a server-supplied ping URL passes. It is a seam only so that
+// the test suites, whose fixtures serve ping URLs from made-up hosts next to a loopback
+// server, can open it; nothing in the program assigns it.
+var PingURLGate = serverbot.TrustedPingURL
+
 // PollLog names how a config poll's transport stages are logged in DEBUG
 // (serverbot.Request.LogOperation, LogPrefix, LogURLDetail). A nil Logger logs nothing.
 type PollLog struct {
@@ -194,7 +199,29 @@ func fetchConfigPoll(ctx context.Context, client *http.Client, serverAPIHost, se
 		if err := resp.JSON(&cfg); err != nil {
 			return CentralizedConfig{}, resp.Status, fmt.Errorf("healthcheck config: bad JSON: %w", err)
 		}
+		// The ping URLs come from a lower-trust peer and are POSTed to by the daemon as root:
+		// only https URLs without user info on the monitor's registrable domain are kept. A
+		// refused alive or backup URL makes the answer incomplete, as a missing one does; a
+		// refused check is dropped.
+		cfg.AliveURL = PingURLGate(cfg.AliveURL, serverAPIHost)
+		cfg.BackupURL = PingURLGate(cfg.BackupURL, serverAPIHost)
+		for name, u := range cfg.Checks {
+			if trusted := PingURLGate(u, serverAPIHost); trusted != "" {
+				cfg.Checks[name] = trusted
+				continue
+			}
+			delete(cfg.Checks, name)
+			if plog.Logger != nil {
+				logging.DebugStep(plog.Logger, plog.Operation, "ping URL of check %q refused: not https, has user info, or is outside the monitor domain", name)
+			}
+		}
+		if len(cfg.Checks) == 0 {
+			cfg.Checks = nil
+		}
 		if cfg.AliveURL == "" || cfg.BackupURL == "" {
+			if plog.Logger != nil {
+				logging.DebugStep(plog.Logger, plog.Operation, "alive or backup ping URL missing or refused (not https, has user info, or outside the monitor domain)")
+			}
 			return CentralizedConfig{}, resp.Status, fmt.Errorf("healthcheck config: incomplete response")
 		}
 		return cfg, resp.Status, nil

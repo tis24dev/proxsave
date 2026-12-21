@@ -3,6 +3,8 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -114,6 +116,8 @@ type CloudStorage struct {
 	ownerCache     map[string]remoteOwner
 	logPathMu      sync.Mutex
 	logPathMissing bool
+	// budgetNoted is set once the pass has said it stopped for its budget.
+	budgetNoted bool
 	// hostname is this machine's name, resolved once at construction: retention
 	// only prunes backups this host owns.
 	hostname string
@@ -1233,7 +1237,14 @@ func (c *CloudStorage) Store(ctx context.Context, backupFile string, metadata *t
 		}
 
 		for _, srcFile := range associatedFiles {
-			if _, err := safefs.Stat(ctx, srcFile, c.fsIoTimeout()); err != nil {
+			fi, err := safefs.Lstat(ctx, srcFile, c.fsIoTimeout())
+			if err == nil && !fi.Mode().IsRegular() {
+				// BACKUP_PATH may be on a share another host writes: a sidecar replaced by a
+				// symlink is not uploaded in the place of the sidecar.
+				c.logger.Debug("Cloud Storage: upload - skipping sidecar %s: not a regular file", filepath.Base(srcFile))
+				continue
+			}
+			if err != nil {
 				// A dead mount must not wedge the store, so a timeout still skips the sidecar,
 				// but a TIMEOUT is not a MISSING file: surface it so a silently-dropped sidecar
 				// is visible instead of looking absent (F08-08).
@@ -1287,7 +1298,7 @@ func (c *CloudStorage) Store(ctx context.Context, backupFile string, metadata *t
 			issues.add(StoreIssueSidecarNotSaved)
 			c.setLocalPermissions(ctx, backupFile, remoteFile, issues)
 		}
-		if primaryFailed && !errors.As(err, &verifyErr) {
+		if primaryFailed && !errors.As(err, &verifyErr) && c.localDir == "" {
 			c.removeFailedUpload(ctx, filename, remoteFile)
 		}
 		return &StorageError{
@@ -1320,9 +1331,11 @@ func (c *CloudStorage) Store(ctx context.Context, backupFile string, metadata *t
 // the listing counts every bundle as verified, and retention would keep it and delete
 // a good backup in its place. rclone 1.63 and later write to "<name>.<hash>.partial"
 // and remove it on SIGTERM, so there is usually nothing to delete. A copy that went
-// through and failed only its verification keeps its object: it may be good. The run
-// ctx may be the one that stopped the copy, so the delete is bounded by
-// RCLONE_TIMEOUT_CONNECTION instead.
+// through and failed only its verification keeps its object: it may be good. Only a
+// real remote needs this: with CLOUD_REMOTE a local directory the upload writes a temp
+// and renames it, so a failed copy leaves nothing at the final name, and a file already
+// there is not this copy's to delete. The run ctx may be the one that stopped the
+// copy, so the delete is bounded by RCLONE_TIMEOUT_CONNECTION instead.
 func (c *CloudStorage) removeFailedUpload(ctx context.Context, filename, remoteFile string) {
 	timeoutSeconds := c.config.RcloneTimeoutConnection
 	if timeoutSeconds <= 0 {
@@ -1721,6 +1734,12 @@ func (c *CloudStorage) UploadToRemotePath(ctx context.Context, localFile, remote
 // output in memory over multi-hour uploads that then bloats the error messages
 // built from the captured output.
 func (c *CloudStorage) buildRcloneUploadArgs(localFile, remoteFile string) []string {
+	return c.buildRcloneUploadArgsWith(localFile, remoteFile, nil)
+}
+
+// buildRcloneUploadArgsWith is buildRcloneUploadArgs with last, flags that come after
+// everything configured, so that they win.
+func (c *CloudStorage) buildRcloneUploadArgsWith(localFile, remoteFile string, last []string) []string {
 	args := c.buildRcloneArgs("copyto")
 
 	// Add bandwidth limit if configured
@@ -1732,6 +1751,8 @@ func (c *CloudStorage) buildRcloneUploadArgs(localFile, remoteFile string) []str
 	if c.config.RcloneTransfers > 0 {
 		args = append(args, "--transfers", fmt.Sprintf("%d", c.config.RcloneTransfers))
 	}
+
+	args = append(args, last...)
 
 	// Add source and destination
 	args = append(args, localFile, remoteFile)
@@ -1750,9 +1771,171 @@ func truncateRcloneOutput(out []byte) []byte {
 	return append([]byte("...(truncated)...\n"), out[len(out)-maxTail:]...)
 }
 
-// rcloneCopy executes rclone copy command
+// localUploadFlags go after RCLONE_FLAGS in the local form, so they win. rclone 1.60.1
+// retries a failed transfer under the same name and writes through a symlink the share's
+// writer plants there; with one attempt every retry is ProxSave's own, under a new random
+// name. rclone would also set the time by name, so ProxSave does it through a descriptor.
+var localUploadFlags = []string{"--retries", "1", "--low-level-retries", "1", "--local-no-set-modtime"}
+
+// localUploadFlagsFor adds --metadata=false when flags (RCLONE_FLAGS) turn metadata on:
+// rclone would set mode, owner and time by name. Only then, because the flag does not exist
+// before rclone 1.59.
+func localUploadFlagsFor(flags []string) []string {
+	for _, f := range flags {
+		name, _, _ := strings.Cut(f, "=")
+		short := strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "--") && strings.Contains(name, "M")
+		if name == "--metadata" || short {
+			return append(slices.Clone(localUploadFlags), "--metadata=false")
+		}
+	}
+	return localUploadFlags
+}
+
+// uploadChtimes is the seam over safefs.ChtimesHeld.
+var uploadChtimes = safefs.ChtimesHeld
+
+// rcloneCopy executes rclone copy command. With CLOUD_REMOTE a local directory every
+// upload goes to a random ".tmp-" name in the destination folder (a new name for every
+// attempt). Once rclone is done the temp is opened without following links, must be a
+// regular file, gets the source's time through the descriptor and is renamed over the
+// final name: rclone writes through a symlink planted at the final name, a rename
+// replaces it. Right before the rename, while the file is still held open, the name is
+// looked at again and must still be the file that was opened (a swap in between is
+// refused). The temp is removed when the upload, the check or the rename fails. A real
+// remote gets the argv it always got.
 func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile string) error {
-	args := c.buildRcloneUploadArgs(localFile, remoteFile)
+	if c.localDir == "" || !path.IsAbs(remoteFile) {
+		return c.runRcloneCopy(ctx, localFile, remoteFile, remoteFile, nil)
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	temp := path.Join(path.Dir(remoteFile), ".tmp-"+hex.EncodeToString(rnd[:]))
+	if err := c.runRcloneCopy(ctx, localFile, temp, remoteFile, localUploadFlagsFor(c.config.RcloneFlags)); err != nil {
+		c.removeUploadTemp(ctx, temp)
+		return err
+	}
+	if err := c.sealUploadTemp(ctx, localFile, temp); err != nil {
+		c.removeUploadTemp(ctx, temp)
+		c.logger.Debug("Cloud Storage: upload - the temp for %s was refused: %v", remoteFile, err)
+		return &rcloneCommandError{
+			msg:   fmt.Sprintf("rclone copy failed: %v", err),
+			short: safefs.SystemErrorText(err),
+			err:   err,
+		}
+	}
+	if err := safefs.Rename(ctx, temp, remoteFile, c.uploadLimit()); err != nil {
+		c.removeUploadTemp(ctx, temp)
+		c.logger.Debug("Cloud Storage: upload - renaming the temp over %s failed: %v", remoteFile, err)
+		return &rcloneCommandError{
+			msg:   fmt.Sprintf("rclone copy failed: %v", err),
+			short: safefs.SystemErrorText(err),
+			err:   err,
+		}
+	}
+	return nil
+}
+
+// uploadLimit is the time one upload may take (RCLONE_TIMEOUT_OPERATION, 0 = unbounded):
+// the limit of everything that follows rclone's run, like the run itself.
+func (c *CloudStorage) uploadLimit() time.Duration {
+	return time.Duration(c.config.RcloneTimeoutOperation) * time.Second
+}
+
+// errReplacedBeforePublish is the cause of a temp whose name no longer names the file that
+// was opened and checked: something replaced it before the rename.
+var errReplacedBeforePublish = errors.New("replaced before it was published")
+
+// inodeOf is the device and inode of fi for a DEBUG line, 0/0 when the platform has none.
+func inodeOf(fi os.FileInfo) (dev, ino uint64) {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+		return uint64(st.Dev), uint64(st.Ino)
+	}
+	return 0, 0
+}
+
+// requireSealedName looks at the name of the temp once more, right before the rename and
+// while sealUploadTemp still holds the file open (on FUSE or CIFS a name can get another
+// inode number once nothing holds it), and requires it to still be the file sealUploadTemp
+// opened: a regular file (cause "not a regular file") with the same device and inode
+// (cause "replaced before it was published"). rcloneCopy removes the name in both refusals.
+func (c *CloudStorage) requireSealedName(ctx context.Context, temp string, sealed os.FileInfo) error {
+	now, err := safefs.Lstat(ctx, temp, c.uploadLimit())
+	if err != nil {
+		c.logger.Debug("Cloud Storage: upload - the name of %s could not be checked before the rename: %v", filepath.Base(temp), err)
+		return err
+	}
+	if !now.Mode().IsRegular() {
+		c.logger.Debug("Cloud Storage: upload - %s is no longer a regular file before the rename (mode %v)", filepath.Base(temp), now.Mode().Type())
+		return &os.PathError{Op: "open", Path: temp, Err: safefs.ErrNotRegular}
+	}
+	if !os.SameFile(sealed, now) {
+		sd, si := inodeOf(sealed)
+		nd, ni := inodeOf(now)
+		c.logger.Debug("Cloud Storage: upload - %s names inode %d/%d before the rename, the file that was opened is %d/%d",
+			filepath.Base(temp), nd, ni, sd, si)
+		return errReplacedBeforePublish
+	}
+	return nil
+}
+
+// sealUploadTemp opens the temp that rclone wrote without following a link, requires a
+// regular file (cause "not a regular file"), gives it the time of the source through the
+// descriptor and, while the file is still held open and right before the rename, checks
+// that the name is still that file (requireSealedName). A refused time change is only a
+// DEBUG fact. Every step is bounded by the upload's own limit.
+func (c *CloudStorage) sealUploadTemp(ctx context.Context, localFile, temp string) error {
+	limit := c.uploadLimit()
+	f, err := safefs.Run(ctx, "open", temp, limit, func() (*os.File, error) {
+		return safefs.OpenRegular(temp, os.O_RDONLY, 0)
+	})
+	if err != nil {
+		return err
+	}
+	closeHeld := func() {
+		_, _ = safefs.Run(ctx, "close", temp, limit, func() (struct{}, error) {
+			return struct{}{}, f.Close()
+		})
+	}
+	held, err := safefs.Run(ctx, "fstat", temp, limit, func() (os.FileInfo, error) {
+		return f.Stat()
+	})
+	if err != nil {
+		if !safefs.IsAbandoned(err) {
+			closeHeld()
+		}
+		return err
+	}
+	src, err := safefs.Stat(ctx, localFile, limit)
+	if err != nil {
+		c.logger.Debug("Cloud Storage: upload - the source time of %s is unknown: %v", filepath.Base(localFile), err)
+	} else if _, err := safefs.Run(ctx, "chtimes", temp, limit, func() (struct{}, error) {
+		return struct{}{}, uploadChtimes(f, temp, src.ModTime(), src.ModTime())
+	}); err != nil {
+		c.logger.Debug("Cloud Storage: upload - unable to set the time of %s: %v", temp, err)
+		if safefs.IsAbandoned(err) {
+			// the worker may still use the descriptor: its finalizer closes it
+			return c.requireSealedName(ctx, temp, held)
+		}
+	}
+	nameErr := c.requireSealedName(ctx, temp, held)
+	closeHeld()
+	return nameErr
+}
+
+// removeUploadTemp removes the temp of a local-form upload, best effort and bounded, even
+// when the upload's own context is already done.
+func (c *CloudStorage) removeUploadTemp(ctx context.Context, temp string) {
+	if err := safefs.Remove(context.WithoutCancel(ctx), temp, c.fsIoTimeout()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.logger.Debug("Cloud Storage: upload - could not remove the temp %s: %v", temp, err)
+	}
+}
+
+// runRcloneCopy runs one rclone copyto of localFile to target. shown is the name the
+// operator knows the destination by: the target's own name is replaced by it in the output.
+func (c *CloudStorage) runRcloneCopy(ctx context.Context, localFile, target, shown string, last []string) error {
+	args := c.buildRcloneUploadArgsWith(localFile, target, last)
 
 	c.logger.Debug("Running: %s", strings.Join(args, " "))
 
@@ -1764,10 +1947,13 @@ func (c *CloudStorage) rcloneCopy(ctx context.Context, localFile, remoteFile str
 		}
 		// Masked before the cut: the kept tail can start inside an RCLONE_FLAGS value
 		// echoed by rclone -vv, and the logger would not recognise the rest of it.
-		transcript := []byte(logging.RedactSecrets(string(output.transcript()), c.flagSecrets...))
+		transcript := logging.RedactSecrets(string(output.transcript()), c.flagSecrets...)
+		if target != shown {
+			transcript = strings.ReplaceAll(transcript, target, shown)
+		}
 		return &rcloneCommandError{
-			msg:   fmt.Sprintf("rclone copy failed: %v: %s", err, strings.TrimSpace(string(truncateRcloneOutput(transcript)))),
-			short: rcloneCause(string(transcript), err),
+			msg:   fmt.Sprintf("rclone copy failed: %v: %s", err, strings.TrimSpace(string(truncateRcloneOutput([]byte(transcript))))),
+			short: rcloneCause(transcript, err),
 			err:   err,
 		}
 	}
@@ -2362,7 +2548,7 @@ func (c *CloudStorage) deleteBackupInternal(ctx context.Context, backupFile stri
 
 	failedFiles := make([]string, 0)
 	// remove deletes one remote file and reports whether it is gone.
-	remove := func(rel string) bool {
+	remove := func(ctx context.Context, rel string) bool {
 		exists, snapshotReady := c.remoteFileExists(rel)
 		if snapshotReady && !exists {
 			c.logger.Debug("Cloud storage: skipping delete for %s (not present on remote snapshot)", rel)
@@ -2388,7 +2574,12 @@ func (c *CloudStorage) deleteBackupInternal(ctx context.Context, backupFile stri
 			// which holds no slash, so Base returns it whole.
 			detail := rcloneFailureDetail(msg, err)
 			c.logger.Debug("Cloud Storage: retention - failed to delete %s: %s", rel, detail)
-			logDeleteFailure(c.logger, rel, rcloneCause(msg, err))
+			if retentionBudgetSpent(ctx) {
+				// The pass budget ended this delete: the file is only postponed.
+				c.logger.Debug("Cloud Storage: retention - %s postponed, the pass budget ended: %s", rel, detail)
+			} else {
+				logDeleteFailure(c.logger, rel, rcloneCause(msg, err))
+			}
 			// rel for the same reason as the line above: Base is a no-op on a remote
 			// path, and the summary would name the same file differently from the
 			// per-file line it sits under.
@@ -2402,15 +2593,18 @@ func (c *CloudStorage) deleteBackupInternal(ctx context.Context, backupFile stri
 
 	dataFailed := false // true if the backup data archive (not just a sidecar) failed to delete
 	for _, rel := range dataNames {
-		if !remove(rel) {
+		if !remove(ctx, rel) {
 			dataFailed = true
 		}
 	}
 	if dataFailed {
 		c.logger.Debug("Cloud storage: keeping the sidecars of %s, the backup was not deleted", filepath.Base(backupFile))
 	} else {
+		var finish context.CancelFunc
+		ctx, finish = c.finishContext(ctx)
+		defer finish()
 		for _, rel := range sidecarNames {
-			remove(rel)
+			remove(ctx, rel)
 		}
 	}
 
@@ -2643,7 +2837,19 @@ func (c *CloudStorage) ApplyRetention(ctx context.Context, config RetentionConfi
 	// Attribute each candidate to its owning host (one manifest read per archive)
 	// and drop everything this host does not own, BEFORE anything is counted toward
 	// the keep limit or selected for deletion.
-	c.resolveRetentionOwners(ctx, backups)
+	if err := c.resolveRetentionOwners(ctx, backups); err != nil {
+		// A manifest that cannot be attributed is not judged on its name: nothing is deleted.
+		c.logger.Debug("Cloud storage - retention: could not read the owners of the backups: %v", err)
+		c.logger.Info("  List failed: %s", ErrorCause(err))
+		return 0, &StorageError{
+			Location:    LocationCloud,
+			Operation:   "apply_retention",
+			Path:        c.remoteLabel(),
+			Err:         err,
+			IsCritical:  false,
+			Recoverable: true,
+		}
+	}
 	scope, err := applyRetentionHostScope("Cloud storage", retentionIdentity{hostname: c.hostname, aliases: c.hostAliases, serverID: c.serverID, thisRunArchive: c.thisRunArchive}, backups, c.logger)
 	if err != nil {
 		// See LocalStorage.ApplyRetention: a host that cannot name itself does not
@@ -2672,19 +2878,95 @@ func (c *CloudStorage) ApplyRetention(ctx context.Context, config RetentionConfi
 		return 0, nil
 	}
 
-	// Apply appropriate retention policy
+	// The policy first decides what to delete, and prints what it prints, before any
+	// budget starts: the plan is only a list.
+	var plan *retentionPlan
 	if config.Policy == "gfs" {
-		deleted, err = c.applyGFSRetention(ctx, backups, config)
+		plan = c.applyGFSRetention(backups, config)
 	} else {
-		deleted, err = c.applySimpleRetention(ctx, backups, config.MaxBackups)
+		plan = c.applySimpleRetention(backups, config.MaxBackups)
 	}
-	if err != nil {
-		return deleted, err
+
+	// The log count is made only when the deletion is reached, and keeps its own bound
+	// as it had before the pass budget: counted inside the budget, a slow log listing
+	// would use all of it and no archive would be deleted.
+	initialLogs := -1
+	if plan != nil {
+		initialLogs = c.countLogFiles(ctx, plan.all)
 	}
-	if err := c.pruneOrphanLogs(ctx, backups); err != nil {
+
+	// One budget for everything the pass deletes, archives, their logs and the orphan
+	// logs alike (see retentionPassContext).
+	passCtx, endPass := c.retentionPassContext(ctx)
+	defer endPass()
+	c.budgetNoted = false
+
+	if plan != nil {
+		deleted, err = c.deleteBatched(passCtx, plan.toDelete, plan.all, initialLogs)
+		if err != nil {
+			return deleted, err
+		}
+	}
+	if err := c.pruneOrphanLogs(passCtx, backups); err != nil {
 		return deleted, err
 	}
 	return deleted, nil
+}
+
+// errRetentionBudget is the cause of the context of a cloud retention pass whose budget
+// ran out: a pass that stops for it is not an error, the rest is left for the next backup.
+var errRetentionBudget = errors.New("retention pass budget used")
+
+// retentionPassContext bounds the whole deletion work of one cloud retention pass by ONE
+// budget of RCLONE_TIMEOUT_OPERATION. Before it, every archive got a fresh budget of its
+// own (boundManagementCtx), so the pass lasted as long as the remote had entries to
+// delete, with the backup lock held. 0 is no pass budget, as it is no upload limit.
+// Under a run deadline (the daemon's MAX_RUN_DURATION) the earlier of the two wins, and
+// only the budget running out is a stop that is not an error.
+func (c *CloudStorage) retentionPassContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if c.config == nil || c.config.RcloneTimeoutOperation <= 0 {
+		return ctx, func() {}
+	}
+	limit := time.Duration(c.config.RcloneTimeoutOperation) * time.Second
+	return context.WithTimeoutCause(context.WithValue(ctx, retentionRunKey{}, ctx), limit, errRetentionBudget)
+}
+
+// retentionRunKey is where a pass context keeps the context of the run it was made from.
+type retentionRunKey struct{}
+
+// finishContext is for what goes with an archive already deleted, its sidecars and its
+// log: no later pass looks for them, so they are not left when the pass budget ends. One
+// more RCLONE_TIMEOUT_OPERATION covers them; the run's own deadline and cancel still hold.
+func (c *CloudStorage) finishContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	run, ok := ctx.Value(retentionRunKey{}).(context.Context)
+	if !ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(run, time.Duration(c.config.RcloneTimeoutOperation)*time.Second)
+}
+
+// retentionBudgetSpent reports whether ctx is done because the pass budget ran out (and
+// not because the run was cancelled).
+func retentionBudgetSpent(ctx context.Context) bool {
+	return ctx.Err() != nil && errors.Is(context.Cause(ctx), errRetentionBudget)
+}
+
+// stopForBudget records that the pass stopped for its budget with remaining archives not
+// attempted, and says so once. The archives count as not deleted, so the outcome line
+// that follows reports "n of m".
+func (c *CloudStorage) stopForBudget(remaining int) {
+	c.retTally.notDeleted += remaining
+	c.logger.Debug("Cloud storage: retention - the pass budget of %ds is used, %d archive(s) not attempted", c.config.RcloneTimeoutOperation, remaining)
+	c.noteBudgetStop()
+}
+
+// noteBudgetStop prints the stop line, once per pass.
+func (c *CloudStorage) noteBudgetStop() {
+	if c.budgetNoted {
+		return
+	}
+	c.budgetNoted = true
+	c.logger.Info("  Deletion stopped after %ds, the rest at the next backup", c.config.RcloneTimeoutOperation)
 }
 
 // pruneOrphanLogs runs the orphan-log pass (log_orphans.go) on CLOUD_LOG_PATH once
@@ -2718,6 +3000,11 @@ func (c *CloudStorage) pruneOrphanLogs(ctx context.Context, backups []*types.Bac
 		remove: c.deleteLogObject,
 	}, backups, c.retTally.removed)
 	mergeOrphanLogs(&c.lastRet, &c.retTally, res)
+	if retentionBudgetSpent(ctx) && (res.stopped != nil || res.notDeleted > 0) {
+		// The budget of the pass ran out here: not an error, the rest is for the next backup.
+		c.noteBudgetStop()
+		return nil
+	}
 	return res.stopped
 }
 
@@ -2771,8 +3058,21 @@ func (c *CloudStorage) deleteLogObject(ctx context.Context, name string) error {
 	return nil
 }
 
-// applyGFSRetention applies GFS (Grandfather-Father-Son) retention policy
-func (c *CloudStorage) applyGFSRetention(ctx context.Context, backups []*types.BackupMetadata, config RetentionConfig) (int, error) {
+// retentionPlan is what a policy decided to delete (toDelete, oldest first, protected
+// archives already left out) out of all, every backup the policy looked at.
+type retentionPlan struct {
+	toDelete []*types.BackupMetadata
+	all      []*types.BackupMetadata
+}
+
+// withoutProtected drops from a plan the archives retention never deletes.
+func (c *CloudStorage) withoutProtected(backups []*types.BackupMetadata) []*types.BackupMetadata {
+	return withoutRetentionProtected(c.logger, "Cloud storage", backups, c.thisRunArchive, time.Now())
+}
+
+// applyGFSRetention applies GFS (Grandfather-Father-Son) retention policy and returns
+// the plan; it is never nil.
+func (c *CloudStorage) applyGFSRetention(backups []*types.BackupMetadata, config RetentionConfig) *retentionPlan {
 	eligible, inert := partitionRetentionEligible(backups)
 	c.retTally.skipped = logRetentionSkipped(c.logger, "Cloud Storage", inert)
 	backups = eligible
@@ -2808,15 +3108,17 @@ func (c *CloudStorage) applyGFSRetention(ctx context.Context, backups []*types.B
 		return toDelete[i].BackupFile < toDelete[j].BackupFile
 	})
 
-	// Delete in batches to avoid API rate limits
-	return c.deleteBatched(ctx, toDelete, backups)
+	// The plan: ApplyRetention deletes it in batches (to avoid API rate limits) once it
+	// has counted the logs.
+	return &retentionPlan{toDelete: c.withoutProtected(toDelete), all: backups}
 }
 
-// applySimpleRetention applies simple count-based retention policy
-func (c *CloudStorage) applySimpleRetention(ctx context.Context, backups []*types.BackupMetadata, maxBackups int) (int, error) {
+// applySimpleRetention applies simple count-based retention policy and returns the
+// plan, nil when there is nothing to delete.
+func (c *CloudStorage) applySimpleRetention(backups []*types.BackupMetadata, maxBackups int) *retentionPlan {
 	if maxBackups <= 0 {
 		c.logger.Debug("Retention disabled for cloud storage (maxBackups = %d)", maxBackups)
-		return 0, nil
+		return nil
 	}
 
 	eligible, inert := partitionRetentionEligible(backups)
@@ -2826,7 +3128,7 @@ func (c *CloudStorage) applySimpleRetention(ctx context.Context, backups []*type
 	totalBackups := len(backups)
 	if totalBackups <= maxBackups {
 		c.logger.Debug("Cloud storage: %d backups (within retention limit of %d)", totalBackups, maxBackups)
-		return 0, nil
+		return nil
 	}
 
 	// Calculate how many to delete
@@ -2841,25 +3143,30 @@ func (c *CloudStorage) applySimpleRetention(ctx context.Context, backups []*type
 	oldBackups := slices.Clone(backups[maxBackups:])
 	slices.Reverse(oldBackups)
 
-	// Delete in batches to avoid API rate limits
-	return c.deleteBatched(ctx, oldBackups, backups)
+	// The plan: ApplyRetention deletes it in batches (to avoid API rate limits) once it
+	// has counted the logs.
+	return &retentionPlan{toDelete: c.withoutProtected(oldBackups), all: backups}
 }
 
 // deleteBatched deletes backups in batches to avoid API rate limits. all is every
 // backup the policy looked at: its count is the total, and its archives name the
-// logs counted as this destination's.
-func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.BackupMetadata, all []*types.BackupMetadata) (int, error) {
-	backups = withoutRetentionProtected(c.logger, "Cloud storage", backups, c.thisRunArchive, time.Now())
+// logs counted as this destination's. backups is the plan, already without the archives
+// retention protects. initialLogs is the count of logs, made by the caller before the
+// pass budget started (-1 when there is none).
+func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.BackupMetadata, all []*types.BackupMetadata, initialLogs int) (int, error) {
 	totalBackups := len(all)
 	deleted := 0
 	logsDeleted := 0
 	c.retTally.planned = len(backups)
 	batchSize := c.config.CloudBatchSize
 	batchPause := time.Duration(c.config.CloudBatchPause) * time.Second
-	initialLogs := c.countLogFiles(ctx, all)
 
 	for i, backup := range backups {
 		if err := ctx.Err(); err != nil {
+			if retentionBudgetSpent(ctx) {
+				c.stopForBudget(len(backups) - i)
+				break
+			}
 			return deleted, err
 		}
 
@@ -2872,6 +3179,10 @@ func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.Backu
 			if ctxErr := ctx.Err(); ctxErr != nil && err == ctxErr {
 				// Cancelled before this backup was touched: stop as the check above
 				// does, without counting it as not deleted.
+				if retentionBudgetSpent(ctx) {
+					c.stopForBudget(len(backups) - i)
+					break
+				}
 				return deleted, ctxErr
 			}
 			if !errors.Is(err, errBackupSidecarDeleteOnly) {
@@ -2895,13 +3206,23 @@ func (c *CloudStorage) deleteBatched(ctx context.Context, backups []*types.Backu
 
 		// Pause after each batch to avoid API rate limits
 		if batchSize > 0 && deleted%batchSize == 0 && i < len(backups)-1 {
+			// The pause is part of the budget: it never runs past a deadline.
+			pause := batchPause
+			if deadline, ok := ctx.Deadline(); ok {
+				pause = max(min(pause, time.Until(deadline)), 0)
+			}
 			c.logger.Debug("Batch of %d deletions completed, pausing for %v to avoid API rate limits",
-				batchSize, batchPause)
-			c.sleep(batchPause)
+				batchSize, pause)
+			c.sleep(pause)
 		}
 	}
 
 	remaining := max(totalBackups-deleted, 0)
+
+	// The budget may have ended during the last deletion, with nothing left to attempt.
+	if retentionBudgetSpent(ctx) {
+		c.noteBudgetStop()
+	}
 
 	if logsRemaining, ok := computeRemaining(initialLogs, logsDeleted); ok {
 		c.logger.Debug("Cloud storage retention applied: deleted %d backups (logs deleted: %d), %d backups remaining (%d logs remaining)",
@@ -2950,7 +3271,10 @@ func (c *CloudStorage) GetStats(ctx context.Context) (stats *StorageStats, err e
 	// Only this host's backups are counted: the listing matches every hostname, and
 	// List reads no manifest, so the owners are looked up as retention looks them up
 	// (one rclone cat per archive, under the management budget).
-	c.resolveRetentionOwners(ctx, backups)
+	if err := c.resolveRetentionOwners(ctx, backups); err != nil {
+		c.logger.Debug("Cloud storage - stats unavailable, the owners of the backups were not read: %v", err)
+		return nil, err
+	}
 	stats = ownedStorageStats(backups, retentionIdentity{hostname: c.hostname, aliases: c.hostAliases, serverID: c.serverID})
 	stats.FilesystemType = FilesystemType("rclone-" + c.backendLabel())
 	logging.DebugStep(c.logger, "cloud stats", "backups=%d of %d listed, size=%s", stats.TotalBackups, stats.ListedBackups, utils.FormatBytes(stats.TotalSize))
@@ -3132,7 +3456,46 @@ func (c *CloudStorage) callWaitForRetry(ctx context.Context, d time.Duration) er
 }
 
 func defaultRunCommand(ctx context.Context, name string, args ...string) (rcloneOutput, error) {
-	cmd, err := safeexec.CommandContext(ctx, name, args...)
+	return runCommandCapped(ctx, rcloneOutputCap(args), name, args...)
+}
+
+// rcloneOutputCap is the most stdout kept from the rclone call args: a manifest read
+// ("rclone cat") is capped like every other manifest read, the others are not.
+func rcloneOutputCap(args []string) int64 {
+	if len(args) > 0 && args[0] == "cat" {
+		return backup.MaxManifestBytes
+	}
+	return 0
+}
+
+// cappedBuffer keeps what it is given up to limit bytes. The first write past the cap is
+// refused and stops the command, so a remote object that never ends is not read on.
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	limit    int64
+	overflow bool
+	stop     context.CancelFunc
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if int64(b.buf.Len()+len(p)) > b.limit {
+		b.overflow = true
+		b.stop()
+		return 0, safefs.ErrTooLarge
+	}
+	return b.buf.Write(p)
+}
+
+// runCommandCapped is defaultRunCommand with stdout limited to limit bytes (0: no
+// limit). Past the limit rclone is stopped and the call fails with safefs.ErrTooLarge.
+func runCommandCapped(ctx context.Context, limit int64, name string, args ...string) (rcloneOutput, error) {
+	runCtx := ctx
+	stop := context.CancelFunc(func() {})
+	if limit > 0 {
+		runCtx, stop = context.WithCancel(ctx)
+		defer stop()
+	}
+	cmd, err := safeexec.CommandContext(runCtx, name, args...)
 	if err != nil {
 		return rcloneOutput{}, err
 	}
@@ -3148,10 +3511,23 @@ func defaultRunCommand(ctx context.Context, name string, args ...string) (rclone
 	// "<name>.<hash>.partial" of an upload they did not finish, which a SIGKILL
 	// leaves on the remote. One that does not exit within WaitDelay is SIGKILLed.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	var capped *cappedBuffer
+	if limit > 0 {
+		capped = &cappedBuffer{limit: limit, stop: stop}
+		cmd.Stdout = capped
+	} else {
+		cmd.Stdout = &stdout
+	}
 	cmd.Stderr = &stderr
 	err = cmd.Run()
+	if capped != nil {
+		stdout = capped.buf
+		if capped.overflow {
+			return rcloneOutput{stdout: stdout.Bytes(), stderr: stderr.Bytes()}, fmt.Errorf("rclone output %w (%d bytes)", safefs.ErrTooLarge, limit)
+		}
+	}
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && ctx.Err() != nil && exitErr.ExitCode() == rcloneTerminatedExitCode {
 		err = &rcloneTerminatedError{err: err}
 	}

@@ -52,16 +52,22 @@ func partitionRetentionEligible(backups []*types.BackupMetadata) (eligible []*ty
 // fatally at the end of a successful backup, so their presence is the reliable
 // "backup completed" signal (.metadata is best-effort and not used). A bundle is
 // treated as verified because it is only produced after verify plus sidecars.
-func backupHasCompletionSidecar(ctx context.Context, archivePath string, timeout time.Duration) bool {
+// The error is non-nil only when a stat was abandoned (bound expiry or cancel): the
+// caller stops its listing on it. Any other stat error means "not this sidecar".
+func backupHasCompletionSidecar(ctx context.Context, archivePath string, timeout time.Duration) (bool, error) {
 	if strings.HasSuffix(archivePath, bundleSuffix) {
-		return true
+		return true, nil
 	}
 	for _, suffix := range []string{".manifest.json", ".sha256"} {
-		if _, err := safefs.Stat(ctx, archivePath+suffix, timeout); err == nil {
-			return true
+		_, err := safefs.Stat(ctx, archivePath+suffix, timeout)
+		if err == nil {
+			return true, nil
+		}
+		if safefs.IsAbandoned(err) {
+			return false, err
 		}
 	}
-	return false
+	return false, nil
 }
 
 // RetentionConfig defines the retention policy configuration

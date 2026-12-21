@@ -541,6 +541,9 @@ var (
 	// inside the root directory, what is left of it is a prefix the full-root replacement
 	// cannot see.
 	backupCharTruncatedPathRe = regexp.MustCompile(`/[^\s"]*\.\.\.`)
+	// The PBS client takes a path, so the run log reaches it through a private copy in a
+	// random directory; the goldens keep naming the log's own folder.
+	backupCharPrivateLogDirRe = regexp.MustCompile(`\S*/proxsave-log-\d+/`)
 )
 
 // maskBackupChar replaces only what changes from one run or one machine to the next: the
@@ -555,6 +558,7 @@ func maskBackupChar(dirs backupCharDirs, s string) string {
 		}
 		return m
 	})
+	s = backupCharPrivateLogDirRe.ReplaceAllString(s, "<ROOT>/log/")
 	s = backupCharTimestampRe.ReplaceAllString(s, "[<TIME>]")
 	s = backupCharDurationRe.ReplaceAllString(s, "duration=<DURATION>")
 	s = backupCharSHA256Re.ReplaceAllString(s, "<SHA256>")

@@ -1,0 +1,302 @@
+[
+ {
+  "path": ".",
+  "type": "dir",
+  "mode": "drwxr-xr-x",
+  "owner": "self",
+  "size": 0
+ },
+ {
+  "path": "single",
+  "type": "dir",
+  "mode": "drwxr-xr-x",
+  "owner": "self",
+  "size": 0
+ },
+ {
+  "path": "single/-dash",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "8d74beec1be996322ad76813bafb92d40839895d6dd7ee808b17ca201eac98be",
+  "size": 2
+ },
+ {
+  "path": "single/plain.txt",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "dacf36547c7774a0a170806363b5d412991fbc0d6260b2c00b1d3a80a816c23f",
+  "size": 6
+ },
+ {
+  "path": "single/rel.lnk",
+  "type": "symlink",
+  "mode": "",
+  "owner": "self",
+  "link": "plain.txt",
+  "size": 9
+ },
+ {
+  "path": "single/suid",
+  "type": "file",
+  "mode": "urwxr-xr-x",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "cbc80bb5c0c0f8944bf73b3a429505ac5cde16644978bc9a1e74c5755f8ca556",
+  "size": 2
+ },
+ {
+  "path": "tree",
+  "type": "dir",
+  "mode": "drwxr-xr-x",
+  "owner": "self",
+  "size": 0
+ },
+ {
+  "path": "tree/-dash",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "8d74beec1be996322ad76813bafb92d40839895d6dd7ee808b17ca201eac98be",
+  "size": 2
+ },
+ {
+  "path": "tree/.hidden",
+  "type": "file",
+  "mode": "-rw-------",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "91ee5e9f42ba3d34e414443b36a27b797a56a47aad6bb1e4c1769e69c77ce0ca",
+  "size": 2
+ },
+ {
+  "path": "tree/abs.lnk",
+  "type": "symlink",
+  "mode": "",
+  "owner": "self",
+  "link": "/etc/hostname",
+  "size": 13
+ },
+ {
+  "path": "tree/all-special",
+  "type": "file",
+  "mode": "ugtrwxrwxrwx",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac",
+  "size": 2
+ },
+ {
+  "path": "tree/big.bin",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "886715e4051e827f4fe215df3053af3f85ad0d352db2c829c7487af6d78efe30",
+  "size": 300000
+ },
+ {
+  "path": "tree/dangling.lnk",
+  "type": "symlink",
+  "mode": "",
+  "owner": "self",
+  "link": "nowhere/at/all",
+  "size": 14
+ },
+ {
+  "path": "tree/dirlink.lnk",
+  "type": "symlink",
+  "mode": "",
+  "owner": "self",
+  "link": "sub",
+  "size": 3
+ },
+ {
+  "path": "tree/empty",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 946684798000000000,
+  "atime_ns": 981173106000000700,
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "size": 0
+ },
+ {
+  "path": "tree/emptydir",
+  "type": "dir",
+  "mode": "drwxr-x---",
+  "owner": "self",
+  "size": 0
+ },
+ {
+  "path": "tree/emptydir/nested",
+  "type": "dir",
+  "mode": "drwxr-xr-x",
+  "owner": "self",
+  "size": 0
+ },
+ {
+  "path": "tree/loop.lnk",
+  "type": "symlink",
+  "mode": "",
+  "owner": "self",
+  "link": "loop.lnk",
+  "size": 8
+ },
+ {
+  "path": "tree/new\nline",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "a4fb621495a0122493b2203591c448903c472e306a1ede54fabad829e01075c0",
+  "size": 2
+ },
+ {
+  "path": "tree/plain.txt",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "dacf36547c7774a0a170806363b5d412991fbc0d6260b2c00b1d3a80a816c23f",
+  "size": 6
+ },
+ {
+  "path": "tree/private.key",
+  "type": "file",
+  "mode": "-rw-------",
+  "owner": "self",
+  "mtime_ns": 946684798000000000,
+  "atime_ns": 946684798000000000,
+  "sha256": "b37e50cedcd3e3f1ff64f4afc0422084ae694253cf399326868e07a35f4a45fb",
+  "size": 7
+ },
+ {
+  "path": "tree/rel.lnk",
+  "type": "symlink",
+  "mode": "",
+  "owner": "self",
+  "link": "plain.txt",
+  "size": 9
+ },
+ {
+  "path": "tree/ro",
+  "type": "file",
+  "mode": "-r--r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "8e54b0ca18020275e4aef1ca0eb5e197e066c065c1864817652a8a39c55402cd",
+  "size": 2
+ },
+ {
+  "path": "tree/sgid",
+  "type": "file",
+  "mode": "grwxr-xr-x",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "768c71d785bf6bbbf8c4d6af6582041f2659027140a962cd0c55b11eddfd5e3d",
+  "size": 2
+ },
+ {
+  "path": "tree/sticky",
+  "type": "file",
+  "mode": "trw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "fe8edeeb98cc6d3b93cf2d57000254b84bd9eba34b4df7ce4b87db8b937b7703",
+  "size": 2
+ },
+ {
+  "path": "tree/sticky.d",
+  "type": "dir",
+  "mode": "dtrwxrwxrwx",
+  "owner": "self",
+  "size": 0
+ },
+ {
+  "path": "tree/sub",
+  "type": "dir",
+  "mode": "drwx------",
+  "owner": "self",
+  "size": 0
+ },
+ {
+  "path": "tree/sub/deep",
+  "type": "dir",
+  "mode": "dgrwxr-xr-x",
+  "owner": "self",
+  "size": 0
+ },
+ {
+  "path": "tree/sub/deep/leaf.conf",
+  "type": "file",
+  "mode": "-rw-r-----",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 946684798000000000,
+  "sha256": "26d0bac9f0c7a35b2f3322a0f4ad4517265f56b2c0f4b2ed7cb5cbd30c5868e2",
+  "size": 5
+ },
+ {
+  "path": "tree/sub/escape.lnk",
+  "type": "symlink",
+  "mode": "",
+  "owner": "self",
+  "link": "../../../../../../../etc/passwd",
+  "size": 31
+ },
+ {
+  "path": "tree/sub/up.lnk",
+  "type": "symlink",
+  "mode": "",
+  "owner": "self",
+  "link": "../plain.txt",
+  "size": 12
+ },
+ {
+  "path": "tree/suid",
+  "type": "file",
+  "mode": "urwxr-xr-x",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "cbc80bb5c0c0f8944bf73b3a429505ac5cde16644978bc9a1e74c5755f8ca556",
+  "size": 2
+ },
+ {
+  "path": "tree/uniè中.txt",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "ea46748e171abd2dd4dba5b86bb6589334d86bba2df8d50cbb16b36c83b0856a",
+  "size": 2
+ },
+ {
+  "path": "tree/with space.txt",
+  "type": "file",
+  "mode": "-rw-r--r--",
+  "owner": "self",
+  "mtime_ns": 981173106000000700,
+  "atime_ns": 981173106000000700,
+  "sha256": "488845208811c13e3ab2145ad58be6d5d0cf8d4bd0cb3b68e32b807ea6e74ac1",
+  "size": 3
+ }
+]

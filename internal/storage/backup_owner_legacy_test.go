@@ -172,7 +172,7 @@ func TestLegacyArchiveNamingItsHostStillRotatesOnThatHost(t *testing.T) {
 
 	// The secondary backend never opens a manifest during List, so it attributes
 	// through this helper instead. Pinned here so the two paths cannot drift.
-	if host, _ := manifestOwnerFromLocalArchive(context.Background(), path, 5*time.Second); host != "hostB" {
+	if host, _, _ := manifestOwnerFromLocalArchive(context.Background(), path, 5*time.Second, nil); host != "hostB" {
 		t.Fatalf("manifestOwnerFromLocalArchive = %q, want hostB: the secondary location must attribute the same archive the same way", host)
 	}
 }

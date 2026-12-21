@@ -100,7 +100,20 @@ func inspectRestoreArchiveContents(archivePath string, logger *logging.Logger) (
 	}()
 
 	tarReader := tar.NewReader(reader)
-	archivePaths, metadata, metadataErr, collectErr := collectRestoreArchiveFacts(tarReader)
+	entries, metadata, metadataErr, collectErr := scanRestoreArchive(tarReader)
+	archivePaths := make([]string, len(entries))
+	for i, entry := range entries {
+		archivePaths[i] = entry.name
+	}
+	prefix := ""
+	if legacyPVEPrefixAllowed(metadata, metadataErr) {
+		prefix = detectLegacyPVEPrefix(archivePaths)
+	}
+	// Unsafe entries found before a read failure still win over the fallback to a
+	// full restore, which would write the very entries that were flagged.
+	if err := stopOnUnsafeRestoreEntries(entries, prefix, logger); err != nil {
+		return nil, err
+	}
 	if collectErr != nil {
 		return nil, fmt.Errorf("inspect archive: %w", collectErr)
 	}
@@ -109,10 +122,6 @@ func inspectRestoreArchiveContents(archivePath string, logger *logging.Logger) (
 	}
 
 	logger.Debug("Found %d entries in archive", len(archivePaths))
-	prefix := ""
-	if legacyPVEPrefixAllowed(metadata, metadataErr) {
-		prefix = detectLegacyPVEPrefix(archivePaths)
-	}
 	rememberLegacyPVEPrefix(archivePath, prefix)
 	if prefix != "" {
 		for i, name := range archivePaths {
@@ -131,10 +140,24 @@ func inspectRestoreArchiveContents(archivePath string, logger *logging.Logger) (
 }
 
 func collectRestoreArchiveFacts(tarReader *tar.Reader) ([]string, *restoreDecisionMetadata, error, error) {
+	entries, metadata, metadataErr, err := scanRestoreArchive(tarReader)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	archivePaths := make([]string, len(entries))
+	for i, entry := range entries {
+		archivePaths[i] = entry.name
+	}
+	return archivePaths, metadata, metadataErr, nil
+}
+
+// scanRestoreArchive reads every header once. On a read failure it returns what it
+// collected so far together with the error.
+func scanRestoreArchive(tarReader *tar.Reader) ([]restoreArchiveEntry, *restoreDecisionMetadata, error, error) {
 	var (
-		archivePaths []string
-		metadata     *restoreDecisionMetadata
-		metadataErr  error
+		entries     []restoreArchiveEntry
+		metadata    *restoreDecisionMetadata
+		metadataErr error
 	)
 
 	for {
@@ -143,10 +166,10 @@ func collectRestoreArchiveFacts(tarReader *tar.Reader) ([]string, *restoreDecisi
 			break
 		}
 		if err != nil {
-			return nil, nil, nil, err
+			return entries, metadata, metadataErr, err
 		}
 
-		archivePaths = append(archivePaths, header.Name)
+		entries = append(entries, restoreArchiveEntry{name: header.Name, typeflag: header.Typeflag, linkname: header.Linkname})
 		if metadata != nil || header.FileInfo().IsDir() {
 			continue
 		}
@@ -167,7 +190,7 @@ func collectRestoreArchiveFacts(tarReader *tar.Reader) ([]string, *restoreDecisi
 		metadata = parsed
 	}
 
-	return archivePaths, metadata, metadataErr, nil
+	return entries, metadata, metadataErr, nil
 }
 
 func readRestoreDecisionMetadata(tarReader *tar.Reader, header *tar.Header) ([]byte, error) {

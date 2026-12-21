@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -206,5 +207,34 @@ func TestStoreKeepsTheObjectWhenOnlyVerificationFailed(t *testing.T) {
 	err := cs.Store(context.Background(), backupFile, nil)
 	if !VerificationFailed(err) {
 		t.Fatalf("err = %v, want a verification failure", err)
+	}
+}
+
+// With CLOUD_REMOTE a local directory the upload writes a temp and renames it, so a copy
+// that fails leaves nothing at the final name: a file already there is somebody else's
+// and the failure cleanup must not delete it.
+func TestStoreLocalFormKeepsTheFileAtTheFinalNameWhenTheUploadFails(t *testing.T) {
+	cs, _, archive, root := newLocalFormStore(t, "", false)
+	final := filepath.Join(root, filepath.Base(archive))
+	writeTestFile(t, final, "somebody else's good copy")
+	var deletes []string
+	cs.execCommand = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "copyto":
+			return nil, errors.New("exit status 1")
+		case "deletefile":
+			deletes = append(deletes, args[len(args)-1])
+		}
+		return nil, nil
+	}
+	if err := cs.Store(context.Background(), archive, nil); err == nil {
+		t.Fatal("Store must fail: the copy did not complete")
+	}
+	if len(deletes) != 0 {
+		t.Fatalf("deletefile ran on %v, want no cleanup in the local form", deletes)
+	}
+	got, err := os.ReadFile(final)
+	if err != nil || string(got) != "somebody else's good copy" {
+		t.Fatalf("the file at the final name = %q, %v; want it untouched", got, err)
 	}
 }

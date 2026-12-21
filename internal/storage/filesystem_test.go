@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/tis24dev/proxsave/internal/logging"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"github.com/tis24dev/proxsave/internal/types"
 )
 
@@ -291,37 +292,66 @@ func TestFilesystemDetectorDetectFilesystem_PropagatesHookErrors(t *testing.T) {
 	}
 }
 
-func TestFilesystemDetectorSetPermissions_SkipsWhenOwnershipUnsupported(t *testing.T) {
+// heldDirOf holds the directory of path the way the permission pass does.
+func heldDirOf(t *testing.T, path string) *os.File {
+	t.Helper()
+	dir, err := safefs.OpenHeldDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatalf("OpenHeldDir: %v", err)
+	}
+	t.Cleanup(func() { _ = dir.Close() })
+	return dir
+}
+
+func TestFilesystemDetectorSetPermissionsAt_SkipsWhenOwnershipUnsupported(t *testing.T) {
 	detector := NewFilesystemDetector(newTestLogger())
 	info := &FilesystemInfo{Type: FilesystemCIFS, SupportsOwnership: false}
 
-	// Should no-op even if path doesn't exist.
-	if err := detector.SetPermissions(context.Background(), "/no/such/path", 0, 0, 0o600, info); err != nil {
-		t.Fatalf("SetPermissions error: %v", err)
+	// Should no-op even if the name doesn't exist.
+	missing := filepath.Join(t.TempDir(), "missing")
+	if err := detector.SetPermissionsAt(context.Background(), heldDirOf(t, missing), "missing", missing, 0, 0, 0o600, info); err != nil {
+		t.Fatalf("SetPermissionsAt error: %v", err)
 	}
 }
 
-func TestFilesystemDetectorSetPermissions_ReturnsErrorWhenChmodFails(t *testing.T) {
+// A name that is not in the folder is reported as missing, silently skipped by the caller.
+func TestFilesystemDetectorSetPermissionsAt_MissingNameIsReportedAsMissing(t *testing.T) {
 	detector := NewFilesystemDetector(newTestLogger())
 	info := &FilesystemInfo{Type: FilesystemExt4, SupportsOwnership: true}
 
-	err := detector.SetPermissions(context.Background(), filepath.Join(t.TempDir(), "missing"), 0, 0, 0o600, info)
-	if err == nil {
-		t.Fatalf("expected error")
+	missing := filepath.Join(t.TempDir(), "missing")
+	err := detector.SetPermissionsAt(context.Background(), heldDirOf(t, missing), "missing", missing, 0, 0, 0o600, info)
+	if !errors.Is(err, errNameMissing) {
+		t.Fatalf("err = %v, want errNameMissing", err)
 	}
-	if !errors.Is(err, os.ErrNotExist) && !strings.Contains(err.Error(), "no such file") {
-		t.Fatalf("unexpected error: %v", err)
+}
+
+// Both failures travel: a file the caller does not own fails the chown and the chmod, and
+// neither is dropped.
+func TestFilesystemDetectorSetPermissionsAt_ReturnsBothFailures(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can chown and chmod anything")
 	}
-	// The chown ran first and failed too: both operations travel, neither is dropped.
+	foreign := "/etc/hostname"
+	if _, err := os.Stat(foreign); err != nil {
+		t.Skipf("no %s: %v", foreign, err)
+	}
+	detector := NewFilesystemDetector(newTestLogger())
+	info := &FilesystemInfo{Type: FilesystemExt4, SupportsOwnership: true}
+
+	err := detector.SetPermissionsAt(context.Background(), heldDirOf(t, foreign), "hostname", foreign, 0, 0, 0o600, info)
 	var pe *PermissionsError
 	if !errors.As(err, &pe) || pe.Owner == nil || pe.Mode == nil {
 		t.Fatalf("error = %#v, want a *PermissionsError carrying the chown and the chmod failures", err)
+	}
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("error = %v, want it to unwrap to a permission error", err)
 	}
 }
 
 // A chown that fails is returned too, not only logged at DEBUG, and the chmod still
 // runs after it.
-func TestFilesystemDetectorSetPermissions_ReturnsTheChownFailure(t *testing.T) {
+func TestFilesystemDetectorSetPermissionsAt_ReturnsTheChownFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can chown to any owner; the failure needs an unprivileged run")
 	}
@@ -332,7 +362,7 @@ func TestFilesystemDetectorSetPermissions_ReturnsTheChownFailure(t *testing.T) {
 	}
 	info := &FilesystemInfo{Type: FilesystemExt4, SupportsOwnership: true}
 
-	err := detector.SetPermissions(context.Background(), path, 0, 0, 0o600, info)
+	err := detector.SetPermissionsAt(context.Background(), heldDirOf(t, path), "file.txt", path, 0, 0, 0o600, info)
 	var pe *PermissionsError
 	if !errors.As(err, &pe) || pe.Owner == nil || pe.Mode != nil {
 		t.Fatalf("error = %#v, want a *PermissionsError with the chown failure only", err)
@@ -346,7 +376,7 @@ func TestFilesystemDetectorSetPermissions_ReturnsTheChownFailure(t *testing.T) {
 	}
 }
 
-func TestFilesystemDetectorSetPermissions_SucceedsForExistingFile(t *testing.T) {
+func TestFilesystemDetectorSetPermissionsAt_SucceedsForExistingFile(t *testing.T) {
 	detector := NewFilesystemDetector(newTestLogger())
 	dir := t.TempDir()
 	path := filepath.Join(dir, "file.txt")
@@ -354,10 +384,8 @@ func TestFilesystemDetectorSetPermissions_SucceedsForExistingFile(t *testing.T) 
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	uid := os.Getuid()
-	gid := os.Getgid()
-	if err := detector.SetPermissions(context.Background(), path, uid, gid, 0o600, nil); err != nil {
-		t.Fatalf("SetPermissions error: %v", err)
+	if err := detector.SetPermissionsAt(context.Background(), heldDirOf(t, path), "file.txt", path, os.Getuid(), os.Getgid(), 0o600, nil); err != nil {
+		t.Fatalf("SetPermissionsAt error: %v", err)
 	}
 }
 

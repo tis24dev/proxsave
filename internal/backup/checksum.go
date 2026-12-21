@@ -2,6 +2,7 @@ package backup
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -60,6 +61,19 @@ type Manifest struct {
 	// for X25519/SSH recipients and for legacy archives (which used a fixed salt).
 	PassphraseSalt string `json:"passphrase_salt,omitempty"`
 }
+
+// MaxManifestBytes caps a manifest read from a place another host can write to: a
+// sidecar, the manifest member of a bundle, the output of "rclone cat". A real one is
+// about 650 bytes, and the largest the fields allow (4 KiB archive path, 253 byte host
+// name, 16 targets and 16 incomplete-target reasons of 512 bytes) is about 14 KiB, so
+// the cap is 1 MiB, far above both.
+const MaxManifestBytes = 1 << 20
+
+// maxChecksumFileBytes caps a legacy .sha256 file: one hex digest and a file name.
+const maxChecksumFileBytes = 4 << 10
+
+// ErrManifestTooLarge is the cause of a manifest or checksum file above its cap.
+var ErrManifestTooLarge = safefs.ErrTooLarge
 
 // NormalizeChecksum validates and normalizes a SHA256 checksum string.
 func NormalizeChecksum(value string) (string, error) {
@@ -164,7 +178,10 @@ func CreateManifest(ctx context.Context, logger *logging.Logger, manifest *Manif
 
 	// Write manifest file (owner-only; the integrity manifest is verified by
 	// proxsave itself, it carries no group/world reader).
-	if err := os.WriteFile(outputPath, data, 0o600); err != nil {
+	// Through an exclusive temp renamed over outputPath: outputPath may be on a share
+	// another host writes, and a symlink planted at its name must be replaced, never
+	// followed.
+	if err := safefs.WriteFileReplacing(nil, outputPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write manifest file: %w", err)
 	}
 
@@ -199,7 +216,9 @@ func VerifyChecksumBounded(ctx context.Context, logger *logging.Logger, filePath
 
 // LoadManifest loads a manifest from a JSON file
 func LoadManifest(manifestPath string) (*Manifest, error) {
-	data, err := os.ReadFile(manifestPath)
+	// Sidecars sit on a share other hosts write to: no symlink, no FIFO, no size above
+	// the cap, read through the same open every other share read uses.
+	data, err := safefs.ReadRegularCapped(manifestPath, MaxManifestBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read manifest file: %w", err)
 	}
@@ -210,45 +229,80 @@ func LoadManifest(manifestPath string) (*Manifest, error) {
 		return &manifest, nil
 	}
 
+	// A payload that opens with "{" is JSON, and a broken one stays an error: the legacy
+	// KEY=VALUE reader would take a truncated JSON file for a metadata file that names
+	// nobody. Real legacy metadata files start with a KEY=VALUE line or a comment.
+	if IsJSONPayload(data) {
+		return nil, &ManifestParseError{detail: fmt.Sprintf("failed to parse manifest as JSON (%v)", unmarshalErr)}
+	}
+
 	legacyManifest, legacyErr := loadLegacyManifest(manifestPath, data)
 	if legacyErr == nil {
 		return legacyManifest, nil
 	}
 
-	return nil, fmt.Errorf(
+	return nil, &ManifestParseError{detail: fmt.Sprintf(
 		"failed to parse manifest as JSON (%v) and legacy metadata (%v)",
 		unmarshalErr,
 		legacyErr,
-	)
+	)}
 }
 
-// OwnerFromManifestBytes returns both facts a manifest payload records about the
-// machine that wrote the archive: the host it names and the server identity it
-// carries. Both come from THE SAME payload, which is the point of returning them
-// together rather than reading the manifest twice. On a location several hosts share,
-// a hostname taken from one sidecar and an identity taken from another would describe
-// a writer that never existed, and retention would be deciding a deletion on it.
+// ManifestParseError is a manifest that was read but is neither valid JSON nor a legacy
+// metadata file. Its text is the parser's own detail.
+type ManifestParseError struct{ detail string }
+
+func (e *ManifestParseError) Error() string { return e.detail }
+
+// NewManifestParseError is a manifest payload that was read from somewhere other than a
+// sidecar (an entry of a bundle, say) and could not be parsed; detail is the parser's words.
+func NewManifestParseError(detail string) *ManifestParseError {
+	return &ManifestParseError{detail: detail}
+}
+
+// OwnerFromManifestBytesStrict returns both facts a manifest payload records about the
+// machine that wrote the archive: the host it names and the server identity it carries.
+// Both come from THE SAME payload, which is the point of returning them together rather
+// than reading the manifest twice: on a location several hosts share, a hostname taken
+// from one sidecar and an identity taken from another would describe a writer that never
+// existed, and retention would be deciding a deletion on it.
 //
-// Format precedence is exactly LoadManifest's: JSON wins whenever it parses. The
-// KEY=VALUE fallback can only ever yield a hostname, because the pre-Go pipeline had
-// no notion of a server identity and never wrote such a key. Teaching
-// parseLegacyMetadata one would invent a format no archive on disk carries and
-// could only ever fire on a hand-edited file.
+// Either result may be "", independently, and "" always means "the payload does not say".
+// It is never a match. The KEY=VALUE legacy form can only yield a hostname, because the
+// pre-Go pipeline never wrote a server identity.
 //
-// Either result may be "", independently, and "" always means "the payload does not
-// say". It is never a match.
-func OwnerFromManifestBytes(data []byte) (hostname, serverID string) {
+// The error tells "the payload names nobody" from "the payload is broken". A payload whose first non-space byte is
+// a brace is JSON only, as in LoadManifest: a JSON error is returned (a *ManifestParseError)
+// and the legacy reader is never tried on it. A legacy payload the scanner cannot read
+// (a line above the scanner limit) is a *ManifestParseError too.
+func OwnerFromManifestBytesStrict(data []byte) (hostname, serverID string, err error) {
 	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err == nil {
-		return strings.TrimSpace(manifest.Hostname), strings.TrimSpace(manifest.ServerID)
+	jsonErr := json.Unmarshal(data, &manifest)
+	if jsonErr == nil {
+		return strings.TrimSpace(manifest.Hostname), strings.TrimSpace(manifest.ServerID), nil
+	}
+	if IsJSONPayload(data) {
+		return "", "", &ManifestParseError{detail: fmt.Sprintf("failed to parse manifest as JSON (%v)", jsonErr)}
 	}
 
 	var legacy Manifest
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	if err := parseLegacyMetadata(scanner, &legacy); err != nil {
-		return "", ""
+		// A legacy payload that cannot be read is unusable, not empty: it is worded as
+		// LoadManifest words it (the JSON error and the legacy one), so every path agrees.
+		return "", "", &ManifestParseError{detail: fmt.Sprintf(
+			"failed to parse manifest as JSON (%v) and legacy metadata (parse legacy metadata: %v)",
+			jsonErr,
+			err,
+		)}
 	}
-	return strings.TrimSpace(legacy.Hostname), ""
+	return strings.TrimSpace(legacy.Hostname), "", nil
+}
+
+// IsJSONPayload reports whether a manifest payload is JSON by its first non-space byte.
+// Real legacy metadata files start with a KEY=VALUE line or a comment, never a brace.
+func IsJSONPayload(data []byte) bool {
+	return bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{"))
 }
 
 // loadLegacyManifest attempts to parse legacy Bash metadata files (KEY=VALUE format).
@@ -347,7 +401,7 @@ func parseLegacyMetadata(scanner *bufio.Scanner, legacy *Manifest) error {
 
 func loadLegacyChecksum(archivePath string, legacy *Manifest) {
 	// Attempt to load checksum from legacy .sha256 file
-	if shaData, err := os.ReadFile(archivePath + ".sha256"); err == nil {
+	if shaData, err := safefs.ReadRegularCapped(archivePath+".sha256", maxChecksumFileBytes); err == nil {
 		if checksum, parseErr := ParseChecksumData(shaData); parseErr == nil {
 			legacy.SHA256 = checksum
 		}

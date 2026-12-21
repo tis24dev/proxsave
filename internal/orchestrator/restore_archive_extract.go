@@ -6,8 +6,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -175,14 +177,18 @@ func (log *restoreExtractionLog) writeHeader(opts restoreArchiveOptions) {
 	_, _ = fmt.Fprintf(log.logFile, "\n")
 }
 
-func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, opts restoreArchiveOptions, extractionLog *restoreExtractionLog) (restoreExtractionStats, map[string]bool, error) {
-	var stats restoreExtractionStats
+func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, opts restoreArchiveOptions, extractionLog *restoreExtractionLog) (stats restoreExtractionStats, extractedSet map[string]bool, err error) {
 	selectiveMode := len(opts.categories) > 0
 	// Record what we actually extracted this run so dedup materialization is gated to
 	// it (F-05-01): only a duplicate symlink created by THIS run is ever rebuilt, never
 	// a pre-existing live symlink an out-of-scope or malicious manifest entry points at.
 	// Built for full restore too (not just selective) so restore-to-/ is protected.
-	extractedSet := map[string]bool{}
+	extractedSet = map[string]bool{}
+	// The symlinks this run created: each is a leaf nothing is written through.
+	links := extractedLinks{}
+	// On every exit, a cancelled or cut short extraction included.
+	defer func() { revalidateExtractedLinks(opts, links, extractedSet, &stats) }()
+	resolver := newParentResolver(opts.destRoot)
 	for {
 		if err := ctx.Err(); err != nil {
 			return stats, extractedSet, err
@@ -210,6 +216,14 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 			}
 		}
 
+		// One spelling of the name for every decision below and for the write.
+		rawName := header.Name
+		if err := canonicalizeRestoreHeader(header); err != nil {
+			opts.logger.Warning("Failed to extract %s: %v", rawName, err)
+			stats.filesFailed++
+			continue
+		}
+
 		if skipRestoreArchiveEntry(header, opts, selectiveMode, extractionLog, &stats) {
 			continue
 		}
@@ -218,29 +232,144 @@ func processRestoreArchiveEntries(ctx context.Context, tarReader *tar.Reader, op
 		// (e.g. an in-category name aliasing /etc/shadow) is never legitimate, so
 		// refuse it. Symlinks are intentionally NOT constrained this way: their
 		// targets legitimately point outside the category.
-		if selectiveMode && header.Typeflag == tar.TypeLink && !restoreEntryMatchesCategories(header.Linkname, opts.categories) {
-			opts.logger.Warning("Refusing hardlink %s: target %s is outside the selected categories", header.Name, header.Linkname)
+		// The source is resolved once, here, and that very path is what gets linked.
+		hardlinkFrom := ""
+		if header.Typeflag == tar.TypeLink {
+			if source, ok := hardlinkSource(opts.destRoot, header.Linkname); ok {
+				hardlinkFrom = source
+				if selectiveMode && !hardlinkSourceAllowed(opts.destRoot, header.Linkname, source, opts.categories) {
+					opts.logger.Warning("Refusing hardlink %s: target %s is outside the selected categories", header.Name, header.Linkname)
+					stats.filesFailed++
+					extractionLog.recordSkipped(header.Name, "hardlink target outside selected categories")
+					continue
+				}
+			} else if selectiveMode && !restoreEntryMatchesCategories(header.Linkname, opts.categories) {
+				opts.logger.Warning("Refusing hardlink %s: target %s is outside the selected categories", header.Name, header.Linkname)
+				stats.filesFailed++
+				extractionLog.recordSkipped(header.Name, "hardlink target outside selected categories")
+				continue
+			}
+		}
+		// A symlink restored from the backup is a leaf: an entry that would go
+		// through it, or alias it, is refused and counted as failed.
+		if via := links.through(opts.destRoot, header); via != "" {
+			opts.logger.Warning("Failed to extract %s: %s is a symlink from this backup", header.Name, via)
 			stats.filesFailed++
-			extractionLog.recordSkipped(header.Name, "hardlink target outside selected categories")
 			continue
 		}
-		if err := extractTarEntry(tarReader, header, opts.destRoot, opts.logger); err != nil {
+		// The skip policy also holds for the path the entry really reaches when a
+		// parent directory is a symlink the host already has.
+		if opts.skipFn != nil && !isDedupManifestEntry(header.Name) {
+			if resolved, moved := restoreEntryResolvedName(resolver, opts.destRoot, header.Name, false); moved && opts.skipFn(resolved) {
+				stats.filesSkipped++
+				extractionLog.recordSkipped(header.Name, "skipped by restore policy")
+				continue
+			}
+		}
+		wrote, err := extractTarEntryFrom(tarReader, header, opts.destRoot, opts.logger, hardlinkFrom, resolver)
+		if err != nil {
 			opts.logger.Warning("Failed to extract %s: %v", header.Name, err)
 			stats.filesFailed++
+			if header.Typeflag == tar.TypeSymlink {
+				resolver.reset()
+			}
 			continue
 		}
 
+		if wrote {
+			resolver.wrote(header)
+			links.record(resolver, opts.destRoot, header)
+		}
 		stats.filesExtracted++
-		extractedSet[dedupCleanArchivePath(header.Name)] = true
-		extractionLog.recordRestored(header.Name)
+		if wrote {
+			extractedSet[dedupCleanArchivePath(rawName)] = true
+		}
+		extractionLog.recordRestored(rawName)
 		if opts.onExtracted != nil {
-			opts.onExtracted(header.Name)
+			opts.onExtracted(rawName)
 		}
 		if stats.filesExtracted%100 == 0 {
 			opts.logger.Debug("Extracted %d files...", stats.filesExtracted)
 		}
 	}
 	return stats, extractedSet, nil
+}
+
+// revalidateExtractedLinks judges again, at the end of an extraction into a stage or
+// export folder, every symlink in it: each was judged before the things it crosses
+// existed or were re-pointed. The folder is made for this restore, so all its links come
+// from the archive, those of an earlier extraction into it included. One that now leads
+// outside the root is removed and counted as failed, so the strict path fails closed.
+// At "/" nothing can leave the root.
+func revalidateExtractedLinks(opts restoreArchiveOptions, links extractedLinks, extractedSet map[string]bool, stats *restoreExtractionStats) {
+	if len(links) == 0 || filepath.Clean(opts.destRoot) == string(os.PathSeparator) {
+		return
+	}
+	_, root, err := prepareRootPathsFS(restoreFS, opts.destRoot)
+	if err != nil {
+		opts.logger.Debug("Symlinks of %s not judged again: %v", opts.destRoot, err)
+		return
+	}
+	locations, unreadable := symlinksBelow(root)
+	for _, readErr := range unreadable {
+		below, cause := root, readErr
+		if pathErr, ok := errors.AsType[*fs.PathError](readErr); ok {
+			below, cause = pathErr.Path, pathErr.Err
+		}
+		opts.logger.Debug("Links below %s could not be listed, so they were not judged again: %v", below, readErr)
+		opts.logger.Warning("Failed to judge the links below %s: %v", below, cause)
+		stats.filesFailed++
+	}
+	for _, location := range locations {
+		target, err := restoreFS.Readlink(location)
+		if err != nil {
+			continue
+		}
+		_, err = resolvePathRelativeToBaseWithinRootFS(restoreFS, opts.destRoot, filepath.Dir(location), target)
+		if !isPathSecurityError(err) {
+			continue
+		}
+		stored, mine := links[location]
+		if !mine {
+			stored = "./" + filepath.ToSlash(strings.TrimPrefix(location, root+string(os.PathSeparator)))
+		}
+		if removeErr := restoreFS.Remove(location); removeErr != nil && !os.IsNotExist(removeErr) {
+			opts.logger.Debug("Failed to remove unsafe symlink %s: %v", location, removeErr)
+		}
+		opts.logger.Warning("Failed to extract %s: %v", stored, fmt.Errorf("symlink target escapes root after creation: %s -> %s: %w", stored, target, err))
+		stats.filesFailed++
+		if mine && stats.filesExtracted > 0 {
+			stats.filesExtracted--
+		}
+		delete(extractedSet, dedupCleanArchivePath(stored))
+	}
+}
+
+// symlinksBelow lists the symlinks in the tree at dir, without following any. A
+// directory it cannot read is not skipped silently: it is returned as an error (a
+// *fs.PathError naming the directory) and the walk goes on with the rest of the tree.
+func symlinksBelow(dir string) ([]string, []error) {
+	entries, err := restoreFS.ReadDir(dir)
+	if err != nil {
+		if _, ok := errors.AsType[*fs.PathError](err); !ok {
+			err = &fs.PathError{Op: "readdir", Path: dir, Err: err}
+		}
+		return nil, []error{err}
+	}
+	var found []string
+	var failed []error
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		switch {
+		case e.Type()&os.ModeSymlink != 0:
+			found = append(found, p)
+		case e.IsDir():
+			below, belowErrs := symlinksBelow(p)
+			found = append(found, below...)
+			failed = append(failed, belowErrs...)
+		}
+	}
+	return found, failed
 }
 
 func isDedupManifestEntry(name string) bool {

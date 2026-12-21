@@ -2187,7 +2187,7 @@ func (d *daemon) reporterFromPoll(p configPoll, quiet bool) *health.Reporter {
 		return nil
 	}
 	d.registerReporterSecrets(alive, backup, checks)
-	return health.NewReporter(health.Config{AliveURL: alive, BackupURL: backup, Checks: checks, SendLog: d.cfg.HealthcheckSendLog})
+	return health.NewReporter(health.Config{Client: health.CentralizedPingClient(), AliveURL: alive, BackupURL: backup, Checks: checks, SendLog: d.cfg.HealthcheckSendLog})
 }
 
 // registerReporterSecrets registers the alive/backup URLs plus every dynamic check URL as

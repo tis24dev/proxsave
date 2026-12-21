@@ -280,6 +280,18 @@ use `lsf` (plus `mkdir`, or `touch` + `deletefile` for the write test) and add
 enforced with Go context deadlines rather than rclone flags, so ProxSave does not add
 `--config`, `--timeout`, or `--contimeout`. `RCLONE_FLAGS`, if set, is appended to
 every one of these commands (see the Configuration Reference).
+When `CLOUD_REMOTE` is a local directory, uploads end with `--retries 1
+--low-level-retries 1 --local-no-set-modtime`, which override `RCLONE_FLAGS`. If
+`RCLONE_FLAGS` enables metadata (`--metadata` or `-M`), ProxSave also appends
+`--metadata=false`. ProxSave retries itself and sets the file time on a best-effort
+basis: when it cannot, the upload still succeeds with the time rclone wrote.
+With a local `CLOUD_REMOTE`, rclone writes to a temporary name that ProxSave then
+renames onto the final file, so `--immutable` in `RCLONE_FLAGS` has nothing to
+compare against: an existing file with the same name is replaced.
+Right before the rename ProxSave checks that the temporary name is still the file
+rclone wrote; anything else that can write the same folder could still swap it in the
+instant between that check and the rename, so a local `CLOUD_REMOTE` should be a
+folder that only this host writes.
 
 This describes the **backup** path. The restore and decrypt cloud scan builds its
 rclone calls separately: it uses `cat` to read manifests and `copyto --progress` to
@@ -904,7 +916,7 @@ You can choose the style you prefer; they are equivalent from the tool's point o
 - Separating environments: `production/`, `staging/`
 - Version control: `v1/`, `v2/`
 
-> **Give every host its own prefix.** Retention lists the remote **recursively**, with no depth limit, then keeps only the archives this host owns. The owner is the hostname recorded in the manifest, or the host token the filename carries (`<host>-backup-<timestamp>`) when no manifest can be read. A host answers to the name the kernel reports and to the name it stamps into its own archives (`hostname -f`, so usually the FQDN), and to nothing else: `pve.siteA.example` and `pve.siteB.example` stay two machines, and so do `pve` and `pve.siteB.example` on a host whose FQDN does not resolve, unless the archives record this host's server identity: then they are this host's whatever name they carry. Archives left out of scope are never deleted and are not reported (a run with `--log-level debug` lists them). If `hostname -f` stops resolving the way it did when the archives were written, archives without this host's server identity stop rotating and the run says so (`  Named <name>, not rotated: <N> backups`). A per-host prefix is still worth having on its own merits: smaller listings, counts in the log that match what you expect, and restore menus that show only this host's backups. Leave `CLOUD_REMOTE_PATH` empty only when the remote, or the sub-path in `CLOUD_REMOTE`, belongs to this host alone.
+> **Give every host its own prefix.** Retention lists the remote **recursively**, with no depth limit, then keeps only the archives this host owns. The owner is the hostname recorded in the manifest, or the host token the filename carries (`<host>-backup-<timestamp>`) when the archive has no manifest or its manifest names no host. A manifest that is there but cannot be read or parsed never falls back to the filename: retention stops for that run and deletes nothing (see [Retention deleted nothing: `List failed: manifest <name> could not be read`](TROUBLESHOOTING.md#retention-deleted-nothing-list-failed-manifest-name-could-not-be-read)). A host answers to the name the kernel reports and to the name it stamps into its own archives (`hostname -f`, so usually the FQDN), and to nothing else: `pve.siteA.example` and `pve.siteB.example` stay two machines, and so do `pve` and `pve.siteB.example` on a host whose FQDN does not resolve, unless the archives record this host's server identity: then they are this host's whatever name they carry. Archives left out of scope are never deleted and are not reported (a run with `--log-level debug` lists them). If `hostname -f` stops resolving the way it did when the archives were written, archives without this host's server identity stop rotating and the run says so (`  Named <name>, not rotated: <N> backups`). A per-host prefix is still worth having on its own merits: smaller listings, counts in the log that match what you expect, and restore menus that show only this host's backups. Leave `CLOUD_REMOTE_PATH` empty only when the remote, or the sub-path in `CLOUD_REMOTE`, belongs to this host alone.
 
 ---
 
