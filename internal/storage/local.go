@@ -544,6 +544,11 @@ func (l *LocalStorage) ApplyRetention(ctx context.Context, config RetentionConfi
 	// List all backups
 	l.logger.Debug("Local storage: listing backups for retention policy '%s'", config.Policy)
 	backups, err := l.List(ctx)
+	if err == nil && !l.reads.open() {
+		// The manifest gate closed in this run: no candidate is judged on a filename or an
+		// mtime standing in for a manifest that was not read, whatever List returned.
+		err = errReadsStopped
+	}
 	if err != nil {
 		// Not critical: a backup that could not be deleted is one backup too many,
 		// never a backup lost. The run continues and the caller closes the block with

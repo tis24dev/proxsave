@@ -831,7 +831,13 @@ func (s *SecondaryStorage) ApplyRetention(ctx context.Context, config RetentionC
 	// is the documented secondary layout, so several hosts routinely write into the
 	// same directory, and the "*-backup-*" glob that produced this list matches every
 	// hostname.
-	if err := s.resolveRetentionOwners(ctx, backups); err != nil {
+	err = s.resolveRetentionOwners(ctx, backups)
+	if err == nil && !s.reads.open() {
+		// The manifest gate closed in this run: an owner taken from a filename because a
+		// manifest was not read is not an owner, whatever the lookup returned.
+		err = errReadsStopped
+	}
+	if err != nil {
 		// Archives that were not inspected are not judged on their names: nothing is
 		// deleted, as for a listing that failed.
 		s.logger.Debug("Secondary Storage: retention - could not read the owners of the backups: %v", err)
