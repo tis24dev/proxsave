@@ -763,3 +763,45 @@ func TestOwnTimeoutNamesTheManifest(t *testing.T) {
 		})
 	}
 }
+
+// Retention checks the manifest gate itself, not only through what List and the owner
+// lookup return: a gate an earlier pass of the run closed stops the pass even when
+// nothing in this listing reached a manifest read.
+func TestRetentionStopsOnAGateClosedEarlierInTheRun(t *testing.T) {
+	timedOut := fmt.Errorf("manifest read: %w", safefs.ErrTimeout)
+	for _, location := range []string{"local", "secondary"} {
+		t.Run(location, func(t *testing.T) {
+			dir := t.TempDir()
+			var apply func() (int, error)
+			var summary func() RetentionSummary
+			if location == "local" {
+				l, err := NewLocalStorage(&config.Config{BackupPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "h")
+				if err != nil {
+					t.Fatal(err)
+				}
+				l.reads.note(timedOut)
+				apply = func() (int, error) {
+					return l.ApplyRetention(context.Background(), RetentionConfig{Policy: "simple", MaxBackups: 1})
+				}
+				summary = l.LastRetentionSummary
+			} else {
+				s, err := NewSecondaryStorage(&config.Config{SecondaryPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "h")
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.reads.note(timedOut)
+				apply = func() (int, error) {
+					return s.ApplyRetention(context.Background(), RetentionConfig{Policy: "simple", MaxBackups: 1})
+				}
+				summary = s.LastRetentionSummary
+			}
+			deleted, err := apply()
+			if !errors.Is(err, errReadsStopped) || deleted != 0 {
+				t.Fatalf("ApplyRetention = %d, %v; want 0 and errReadsStopped", deleted, err)
+			}
+			if summary().PassCompleted {
+				t.Fatal("a pass stopped by the closed gate reported itself completed")
+			}
+		})
+	}
+}
