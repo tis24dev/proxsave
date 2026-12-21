@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/tis24dev/proxsave/internal/backup"
 	"github.com/tis24dev/proxsave/internal/config"
@@ -402,10 +403,16 @@ func (l *LocalStorage) loadMetadata(ctx context.Context, backupFile string) (*ty
 		metadata, err := safefs.Run(ctx, "local-bundle-meta", backupFile, timeout, func() (*types.BackupMetadata, error) {
 			return l.loadMetadataFromBundle(ctx, backupFile)
 		})
-		if l.reads.listingStopped() == nil {
-			l.reads.note(err)
+		l.reads.note(err)
+		if err != nil {
+			return metadata, err
 		}
-		return metadata, err
+		// The size and time fallback is a stat of the listing, outside the bound of the
+		// manifest read: an abandoned one must not close the manifest gate.
+		if err := l.fillFromArchiveStat(ctx, metadata, backupFile, timeout); err != nil {
+			return nil, err
+		}
+		return metadata, nil
 	}
 
 	// If file is NOT a bundle → read metadata from OUTSIDE (sidecar .metadata file)
@@ -437,24 +444,33 @@ func (l *LocalStorage) loadMetadata(ctx context.Context, backupFile string) (*ty
 		Version:     manifest.ScriptVersion,
 	}
 
-	if metadata.Timestamp.IsZero() || metadata.Size == 0 {
-		stat, statErr := safefs.Stat(ctx, backupFile, timeout)
-		if safefs.IsAbandoned(statErr) {
-			// A stat of the listing, not a manifest read: the manifest gate stays open.
-			l.reads.noteListing(statErr)
-			return nil, statErr
-		}
-		if statErr == nil {
-			if metadata.Timestamp.IsZero() {
-				metadata.Timestamp = stat.ModTime()
-			}
-			if metadata.Size == 0 {
-				metadata.Size = stat.Size()
-			}
-		}
+	if err := l.fillFromArchiveStat(ctx, metadata, backupFile, timeout); err != nil {
+		return nil, err
 	}
 
 	return metadata, nil
+}
+
+// fillFromArchiveStat completes a missing timestamp or size from the archive itself. An
+// abandoned stat is recorded on the listing gate, never on the manifest gate, and returned.
+func (l *LocalStorage) fillFromArchiveStat(ctx context.Context, metadata *types.BackupMetadata, path string, timeout time.Duration) error {
+	if !metadata.Timestamp.IsZero() && metadata.Size != 0 {
+		return nil
+	}
+	stat, statErr := safefs.Stat(ctx, path, timeout)
+	if safefs.IsAbandoned(statErr) {
+		l.reads.noteListing(statErr)
+		return statErr
+	}
+	if statErr == nil {
+		if metadata.Timestamp.IsZero() {
+			metadata.Timestamp = stat.ModTime()
+		}
+		if metadata.Size == 0 {
+			metadata.Size = stat.Size()
+		}
+	}
+	return nil
 }
 
 func (l *LocalStorage) loadMetadataFromBundle(ctx context.Context, bundlePath string) (*types.BackupMetadata, error) {
@@ -480,27 +496,6 @@ func (l *LocalStorage) loadMetadataFromBundle(ctx context.Context, bundlePath st
 		ProxmoxType: types.ProxmoxType(manifest.ProxmoxType),
 		Compression: types.CompressionType(manifest.CompressionType),
 		Version:     manifest.ScriptVersion,
-	}
-
-	// Bounded like every other filesystem access in this file. The caller already
-	// wraps this whole function in safefs.Run, but that bound only frees the CALLER:
-	// safefs abandons the worker rather than joining it, so a bare os.Stat on a stale
-	// mount would leave a goroutine pinned on it for the process lifetime.
-	if metadata.Timestamp.IsZero() || metadata.Size == 0 {
-		stat, statErr := safefs.Stat(ctx, bundlePath, fsIoTimeout(l.config))
-		if safefs.IsAbandoned(statErr) {
-			// A stat of the listing, not a manifest read: the manifest gate stays open.
-			l.reads.noteListing(statErr)
-			return nil, statErr
-		}
-		if statErr == nil {
-			if metadata.Timestamp.IsZero() {
-				metadata.Timestamp = stat.ModTime()
-			}
-			if metadata.Size == 0 {
-				metadata.Size = stat.Size()
-			}
-		}
 	}
 
 	return metadata, nil

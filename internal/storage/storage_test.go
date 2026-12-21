@@ -677,9 +677,9 @@ func TestLocalStorageLoadMetadataFromBundleFallsBackToStat(t *testing.T) {
 		t.Fatalf("chtimes: %v", err)
 	}
 
-	meta, err := local.loadMetadataFromBundle(context.Background(), bundlePath)
+	meta, err := local.loadMetadata(context.Background(), bundlePath)
 	if err != nil {
-		t.Fatalf("loadMetadataFromBundle(context.Background(), ) error = %v", err)
+		t.Fatalf("loadMetadata(context.Background(), ) error = %v", err)
 	}
 	if !meta.Timestamp.Equal(modTime) {
 		t.Fatalf("Timestamp = %v, want %v", meta.Timestamp, modTime)

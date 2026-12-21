@@ -120,7 +120,7 @@ func TestLocalListManifestArchiveStatStopsTheListing(t *testing.T) {
 	assertListingStopped(t, l.List, l.reads.open, hung, true)
 }
 
-// Stat 4: the bundle stat of loadMetadataFromBundle for a manifest without created_at or size.
+// Stat 4: the bundle stat of loadMetadata for a manifest without created_at or size.
 func TestLocalListBundleStatStopsTheListing(t *testing.T) {
 	old := readBundleManifest
 	readBundleManifest = func(string) (*backup.Manifest, error) { return &backup.Manifest{Hostname: "h"}, nil }
@@ -129,7 +129,7 @@ func TestLocalListBundleStatStopsTheListing(t *testing.T) {
 	dir := t.TempDir()
 	plantArchives(t, dir, 1, true)
 	l, _ := newListingPair(t, dir, false)
-	// Bundle stat calls: 1 = List loop, 2 = loadMetadataFromBundle.
+	// Bundle stat calls: 1 = List loop, 2 = loadMetadata.
 	hung := hangStatWhen(t, func(p string) bool { return strings.HasSuffix(p, bundleSuffix) }, 2)
 	assertListingStopped(t, l.List, l.reads.open, hung, true)
 }
