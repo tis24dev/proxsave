@@ -1893,12 +1893,17 @@ func (c *CloudStorage) sealUploadTemp(ctx context.Context, localFile, temp strin
 	if err != nil {
 		return err
 	}
+	closeHeld := func() {
+		_, _ = safefs.Run(ctx, "close", temp, limit, func() (struct{}, error) {
+			return struct{}{}, f.Close()
+		})
+	}
 	held, err := safefs.Run(ctx, "fstat", temp, limit, func() (os.FileInfo, error) {
 		return f.Stat()
 	})
 	if err != nil {
 		if !safefs.IsAbandoned(err) {
-			_ = f.Close()
+			closeHeld()
 		}
 		return err
 	}
@@ -1915,9 +1920,7 @@ func (c *CloudStorage) sealUploadTemp(ctx context.Context, localFile, temp strin
 		}
 	}
 	nameErr := c.requireSealedName(ctx, temp, held)
-	_, _ = safefs.Run(ctx, "close", temp, limit, func() (struct{}, error) {
-		return struct{}{}, f.Close()
-	})
+	closeHeld()
 	return nameErr
 }
 
