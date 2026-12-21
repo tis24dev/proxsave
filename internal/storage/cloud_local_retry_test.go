@@ -533,9 +533,41 @@ func TestCloudLocalFormKeepsTheTempOpenForAnAbandonedWorker(t *testing.T) {
 		return err
 	}
 	t.Cleanup(func() { uploadChtimes = old })
-	_, _ = cs.sealUploadTemp(ctx, archive, temp)
+	_ = cs.sealUploadTemp(ctx, archive, temp)
 	close(release)
 	if err := <-woke; err != nil {
 		t.Fatalf("the abandoned worker found its descriptor closed: %v", err)
 	}
+}
+
+// A link planted at the temp name shows its cause on the retry line.
+func TestCloudLocalFormLinkedTempShowsItsCauseOnTheAttemptLine(t *testing.T) {
+	cs, buf, archive, root := newLocalFormStore(t, "", false)
+	victim := newVictim(t)
+	cs.config.RcloneRetries = 3
+	cs.waitForRetry = func(context.Context, time.Duration) error { return nil }
+	cs.sleep = func(time.Duration) {}
+	swaps := 0
+	old := uploadChtimes
+	uploadChtimes = func(f *os.File, name string, atime, mtime time.Time) error {
+		swaps++
+		if swaps == 1 {
+			if err := os.Remove(name); err != nil {
+				t.Error(err)
+			}
+			if err := os.Symlink(victim, name); err != nil {
+				t.Error(err)
+			}
+		}
+		return old(f, name, atime, mtime)
+	}
+	t.Cleanup(func() { uploadChtimes = old })
+	final := filepath.Join(root, filepath.Base(archive))
+	if err := cs.UploadToRemotePath(context.Background(), archive, final, false); err != nil {
+		t.Fatalf("the second attempt must succeed: %v", err)
+	}
+	if want := "  Attempt 1/3 failed: not a regular file"; !strings.Contains(buf.String(), want+"\n") {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+	requireVictimUntouched(t, victim)
 }
