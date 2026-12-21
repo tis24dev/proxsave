@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,11 +72,8 @@ func TestLocalGateSeesAHungSidecarStat(t *testing.T) {
 	plantArchives(t, dir, 4, false)
 	l, _ := NewLocalStorage(&config.Config{BackupPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "")
 	calls := hangStat(t, ".metadata")
-	for range 2 {
-		if _, err := l.List(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// The hung read is the listing's own failure, and every later listing finds the gate closed.
+	wantTimeoutThenStopped(t, func() error { _, err := l.List(context.Background()); return err })
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("%d sidecar stats hung, want 1", got)
 	}
@@ -115,19 +113,19 @@ func TestGateSeesAHungBundleRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		s.resolveRetentionOwners(context.Background(), backups)
+	// The hung read is the first lookup's own timeout; every later one finds the gate closed.
+	if err := s.resolveRetentionOwners(context.Background(), backups); !errors.Is(err, safefs.ErrTimeout) {
+		t.Fatalf("secondary: first owner lookup err = %v, want the timeout", err)
+	}
+	if err := s.resolveRetentionOwners(context.Background(), backups); !errors.Is(err, errReadsStopped) {
+		t.Fatalf("secondary: second owner lookup err = %v, want errReadsStopped", err)
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("secondary: %d bundle reads, want 1", got)
 	}
 	calls.Store(0)
 	l, _ := NewLocalStorage(&config.Config{BackupPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "")
-	for range 2 {
-		if _, err := l.List(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	}
+	wantTimeoutThenStopped(t, func() error { _, err := l.List(context.Background()); return err })
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("local: %d bundle reads, want 1", got)
 	}

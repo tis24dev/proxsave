@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -306,6 +308,28 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 
 		// Parse metadata if available
 		metadata, err := l.loadMetadata(ctx, match)
+		if errors.Is(err, errReadsStopped) {
+			// Not inspected is not "no metadata": a filename and an mtime must not stand
+			// in for a manifest this run chose not to read, or retention judges on them.
+			l.logger.Debug("Local Storage: listing - %s not inspected, the metadata reads of this location were stopped: %v", filepath.Base(match), err)
+			return nil, err
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			// The manifest (the sidecar, or the entry inside a bundle) is there and could not
+			// be used (EACCES, EIO, a parse error, a read that timed out): the name and the
+			// mtime do not stand in for what it says, as for a missing one.
+			manifestPath := match + ".metadata"
+			if strings.HasSuffix(match, ".bundle.tar") {
+				manifestPath = match
+			}
+			unusable := unusableManifest(manifestPath, err)
+			var detail *manifestUnusableError
+			if errors.As(unusable, &detail) && detail.detail != "" {
+				l.logger.Debug("Local Storage: listing - %s: %s", filepath.Base(match), detail.detail)
+			}
+			l.logger.Debug("Local Storage: listing - %s not inspected: %v", filepath.Base(match), unusable)
+			return nil, unusable
+		}
 		if err != nil {
 			l.logger.Debug("Local Storage: listing - .metadata missing for %s, using the filename metadata: %v", filepath.Base(match), err)
 			l.lastNoMetadata = append(l.lastNoMetadata, filepath.Base(match))

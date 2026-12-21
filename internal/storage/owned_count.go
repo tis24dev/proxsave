@@ -63,7 +63,7 @@ func OwnedBackups(ctx context.Context, backend Storage, backups []*types.BackupM
 // not implement.
 func attributedListing(ctx context.Context, backend Storage, backups []*types.BackupMetadata) ([]*types.BackupMetadata, retentionIdentity, bool) {
 	var id retentionIdentity
-	resolve := func(context.Context, []*types.BackupMetadata) {}
+	resolve := func(context.Context, []*types.BackupMetadata) error { return nil }
 	switch b := backend.(type) {
 	case *LocalStorage:
 		if b == nil {
@@ -81,7 +81,10 @@ func attributedListing(ctx context.Context, backend Storage, backups []*types.Ba
 			return nil, id, false
 		}
 		id = retentionIdentity{hostname: b.hostname, aliases: b.hostAliases, serverID: b.serverID}
-		resolve = b.resolveRetentionOwners
+		resolve = func(ctx context.Context, listing []*types.BackupMetadata) error {
+			b.resolveRetentionOwners(ctx, listing)
+			return nil
+		}
 	default:
 		return nil, id, false
 	}
@@ -100,7 +103,11 @@ func attributedListing(ctx context.Context, backend Storage, backups []*types.Ba
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	resolve(ctx, listing)
+	if err := resolve(ctx, listing); err != nil {
+		// Not inspected is not "owned by nobody": the caller falls back to the unscoped
+		// total, as it does when retention did not run.
+		return nil, id, false
+	}
 	return listing, id, true
 }
 

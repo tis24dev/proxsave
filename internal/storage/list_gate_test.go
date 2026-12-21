@@ -75,16 +75,22 @@ func TestAHungSidecarDoesNotStopTheListing(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	plantArchives(t, dir, 1, false)
+	plantArchives(t, dir, 2, false)
 	l, err := NewLocalStorage(&config.Config{BackupPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	hangStat(t, ".metadata")
-	for i := 1; i <= 2; i++ {
-		if _, err := l.List(context.Background()); err != nil {
-			t.Fatalf("list %d with a hung sidecar: %v", i, err)
-		}
+	// The archive whose sidecar hangs is not inspected, so the listing fails with the timeout;
+	// the manifest gate (not the listing's) then fails every later listing.
+	if _, err := l.List(context.Background()); !errors.Is(err, safefs.ErrTimeout) {
+		t.Fatalf("list with a hung sidecar and 2 archives: err = %v, want the timeout", err)
+	}
+	if _, err := l.List(context.Background()); !errors.Is(err, errReadsStopped) {
+		t.Fatalf("second list: err = %v, want errReadsStopped", err)
+	}
+	if l.reads.open() {
+		t.Fatal("the manifest gate stayed open after the hung sidecar")
 	}
 	if err := l.reads.listingStopped(); err != nil {
 		t.Fatalf("a hung sidecar stopped the listing: %v", err)
@@ -139,6 +145,25 @@ func TestStoppedListingDoesNotProbeForBundles(t *testing.T) {
 				t.Fatalf("%d stats hung over 3 listings, want 1", got)
 			}
 		})
+	}
+}
+
+// The cause the operator reads in "List failed", "Read failed" and the startup statistics
+// line, and the only way the gate it names gets closed.
+func TestStoppedReadsCauseIsATimeout(t *testing.T) {
+	if got := errReadsStopped.Error(); got != "an earlier read of this location timed out" {
+		t.Fatalf("errReadsStopped = %q", got)
+	}
+	var g readGate
+	g.note(os.ErrNotExist)
+	g.note(context.Canceled)
+	g.note(&os.PathError{Op: "open", Path: "x", Err: os.ErrPermission})
+	if !g.open() {
+		t.Fatal("a read that did not time out closed the gate")
+	}
+	g.note(&safefs.TimeoutError{Op: "stat", Path: "x", Timeout: time.Second})
+	if g.open() {
+		t.Fatal("a timed out read left the gate open")
 	}
 }
 

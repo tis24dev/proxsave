@@ -2,11 +2,13 @@ package storage
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -771,37 +773,108 @@ func adoptionRefusal(meta *types.BackupMetadata, id retentionIdentity) string {
 // taken from one file and an identity taken from another would describe a writer
 // that never existed, and retention would be deciding a deletion on it.
 //
-// Best-effort by design: an empty result means "cannot attribute", which
-// backupBelongsToHost then treats as not-ours. Bounded through safefs so a dead or
-// stale secondary mount cannot wedge the retention pass.
-func manifestOwnerFromLocalArchive(ctx context.Context, archivePath string, timeout time.Duration, gate *readGate) (hostname, serverID string) {
+// An empty result with no error means the manifest is truly missing (os.ErrNotExist):
+// the caller then falls back to the host token of the file name. Every other failure (a
+// closed gate, a timeout, EACCES, EIO, a manifest that does not parse) is returned,
+// because the manifest was not read, which is not "has no manifest", and the caller must
+// not judge the archive on its name. Bounded through safefs so a dead or stale secondary
+// mount cannot wedge the retention pass.
+func manifestOwnerFromLocalArchive(ctx context.Context, archivePath string, timeout time.Duration, gate *readGate) (hostname, serverID string, readErr error) {
 	if !gate.open() {
-		return "", ""
+		return "", "", errReadsStopped
 	}
 	if strings.HasSuffix(archivePath, bundleSuffix) {
 		manifest, err := safefs.Run(ctx, "bundle-manifest-host", archivePath, timeout, func() (*backup.Manifest, error) {
 			return readBundleManifest(archivePath)
 		})
 		gate.note(err)
-		if err != nil || manifest == nil {
-			return "", ""
+		if errors.Is(err, os.ErrNotExist) || (err == nil && manifest == nil) {
+			return "", "", nil
 		}
-		return strings.TrimSpace(manifest.Hostname), strings.TrimSpace(manifest.ServerID)
+		if err != nil {
+			return "", "", unusableManifest(archivePath, err)
+		}
+		return strings.TrimSpace(manifest.Hostname), strings.TrimSpace(manifest.ServerID), nil
 	}
 
 	metadataFile := archivePath + ".metadata"
 	if _, err := safefs.Stat(ctx, metadataFile, timeout); err != nil {
 		gate.note(err)
-		return "", ""
+		if errors.Is(err, os.ErrNotExist) {
+			return "", "", nil
+		}
+		return "", "", unusableManifest(metadataFile, err)
 	}
 	manifest, err := safefs.Run(ctx, "manifest-host", metadataFile, timeout, func() (*backup.Manifest, error) {
 		return loadSidecarManifest(metadataFile)
 	})
 	gate.note(err)
-	if err != nil || manifest == nil {
-		return "", ""
+	if errors.Is(err, os.ErrNotExist) || (err == nil && manifest == nil) {
+		return "", "", nil
 	}
-	return strings.TrimSpace(manifest.Hostname), strings.TrimSpace(manifest.ServerID)
+	if err != nil {
+		return "", "", unusableManifest(metadataFile, err)
+	}
+	return strings.TrimSpace(manifest.Hostname), strings.TrimSpace(manifest.ServerID), nil
+}
+
+// bareCauseError is a failure to read a manifest that names the file in its own text and
+// carries the cause alone for the operator's line.
+type bareCauseError struct {
+	msg   string
+	cause string
+	err   error
+}
+
+func (e *bareCauseError) Error() string     { return e.msg }
+func (e *bareCauseError) Unwrap() error     { return e.err }
+func (e *bareCauseError) BareCause() string { return e.cause }
+
+// manifestUnusableError is a manifest that was found but could not be used: text is what
+// the operator reads ("manifest <file> could not be read: <cause>" or "... could not be
+// parsed"), detail the parser's own words for a DEBUG line, and err the cause underneath.
+type manifestUnusableError struct {
+	text   string
+	detail string
+	err    error
+}
+
+func (e *manifestUnusableError) Error() string { return e.text }
+
+// Is lets errors.Is see the cause underneath. It is not Unwrap on purpose: ErrorCause
+// reads the system error out of a wrapped *fs.PathError and would print the bare cause
+// in place of this text.
+func (e *manifestUnusableError) Is(target error) bool { return errors.Is(e.err, target) }
+
+// unusableManifest names the manifest in the cause of a failure to use it, a read that timed
+// out included ("timed out after 1s"). A closed gate says what happened to the location, not
+// to this file, and a cancelled run is not a verdict on it: both pass unchanged.
+func unusableManifest(path string, err error) error {
+	if err == nil || errors.Is(err, errReadsStopped) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	name := filepath.Base(path)
+	var parseErr *backup.ManifestParseError
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &parseErr) || errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return &manifestUnusableError{text: fmt.Sprintf("manifest %s could not be parsed", name), detail: err.Error(), err: err}
+	}
+	cause := err.Error()
+	var bare interface{ BareCause() string }
+	var pathErr *fs.PathError
+	var linkErr *os.LinkError
+	switch {
+	case errors.Is(err, safefs.ErrTimeout):
+		cause = safefs.SystemErrorText(err) // "timed out after 1s"
+	case errors.As(err, &bare):
+		cause = bare.BareCause()
+	case errors.As(err, &pathErr) && pathErr.Err != nil:
+		cause = pathErr.Err.Error()
+	case errors.As(err, &linkErr) && linkErr.Err != nil:
+		cause = linkErr.Err.Error()
+	}
+	return &manifestUnusableError{text: fmt.Sprintf("manifest %s could not be read: %s", name, cause), err: err}
 }
 
 // manifestFromBundle extracts the manifest entry from a bundle tar.
@@ -825,22 +898,48 @@ func manifestFromBundle(bundlePath string) (*backup.Manifest, error) {
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return nil, fmt.Errorf("metadata %s not found in bundle %s", expectedName, filepath.Base(bundlePath))
+			// A bundle with no manifest entry has no manifest, as a sidecar that is not there.
+			return nil, fmt.Errorf("metadata %s not found in bundle %s: %w", expectedName, filepath.Base(bundlePath), os.ErrNotExist)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read bundle %s: %w", filepath.Base(bundlePath), err)
+			return nil, &bareCauseError{
+				msg:   fmt.Sprintf("read bundle %s: %v", filepath.Base(bundlePath), err),
+				cause: strings.TrimPrefix(err.Error(), "archive/tar: "),
+				err:   err,
+			}
 		}
 		if filepath.Base(hdr.Name) != expectedName {
 			continue
 		}
 		if hdr.Size > backup.MaxManifestBytes {
-			return nil, fmt.Errorf("manifest in bundle %s: %w (%d bytes)", filepath.Base(bundlePath), safefs.ErrTooLarge, backup.MaxManifestBytes)
+			return nil, &bareCauseError{
+				msg:   fmt.Sprintf("manifest in bundle %s: %v (%d bytes)", filepath.Base(bundlePath), safefs.ErrTooLarge, backup.MaxManifestBytes),
+				cause: fmt.Sprintf("%v (%d bytes)", safefs.ErrTooLarge, backup.MaxManifestBytes),
+				err:   safefs.ErrTooLarge,
+			}
+		}
+		// The declared size is the writer's word: the read is bounded on its own.
+		data, readErr := io.ReadAll(io.LimitReader(tr, backup.MaxManifestBytes))
+		if readErr != nil {
+			return nil, &bareCauseError{
+				msg:   fmt.Sprintf("read bundle %s: %v", filepath.Base(bundlePath), readErr),
+				cause: strings.TrimPrefix(readErr.Error(), "archive/tar: "),
+				err:   readErr,
+			}
 		}
 		var manifest backup.Manifest
-		// The declared size is the writer's word: the read is bounded on its own.
-		if err := json.NewDecoder(io.LimitReader(tr, backup.MaxManifestBytes)).Decode(&manifest); err != nil {
-			return nil, fmt.Errorf("parse manifest from bundle %s: %w", filepath.Base(bundlePath), err)
+		decodeErr := json.NewDecoder(bytes.NewReader(data)).Decode(&manifest)
+		if decodeErr == nil {
+			return &manifest, nil
 		}
-		return &manifest, nil
+		// The same rule as a sidecar (backup.LoadManifest): a payload that opens with a brace is
+		// JSON, and a broken one is an error; any other payload (empty, blanks, NUL bytes, a
+		// KEY=VALUE legacy file) is read as the legacy form, and one that names nobody is a
+		// manifest that says nothing, which leaves the name to decide.
+		if backup.IsJSONPayload(data) {
+			return nil, backup.NewManifestParseError(fmt.Sprintf("parse manifest from bundle %s: %v", filepath.Base(bundlePath), decodeErr))
+		}
+		host, _, _ := backup.OwnerFromManifestBytesStrict(data)
+		return &backup.Manifest{Hostname: host}, nil
 	}
 }

@@ -29,11 +29,11 @@ func seedBundlePair(t *testing.T) (dir, standalone, bundle string) {
 	dir = t.TempDir()
 	standalone = filepath.Join(dir, "host-backup-20260101-120000.tar.zst")
 	bundle = standalone + ".bundle.tar"
-	for _, p := range []string{standalone, bundle} {
-		if err := os.WriteFile(p, []byte("x"), 0o640); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(standalone, []byte("x"), 0o640); err != nil {
+		t.Fatal(err)
 	}
+	// A real bundle: its manifest entry is read when the location is listed.
+	writeBundleWithManifest(t, bundle, `{"hostname":"host"}`)
 	return dir, standalone, bundle
 }
 

@@ -786,7 +786,20 @@ func (s *SecondaryStorage) ApplyRetention(ctx context.Context, config RetentionC
 	// is the documented secondary layout, so several hosts routinely write into the
 	// same directory, and the "*-backup-*" glob that produced this list matches every
 	// hostname.
-	s.resolveRetentionOwners(ctx, backups)
+	if err := s.resolveRetentionOwners(ctx, backups); err != nil {
+		// Archives that were not inspected are not judged on their names: nothing is
+		// deleted, as for a listing that failed.
+		s.logger.Debug("Secondary Storage: retention - could not read the owners of the backups: %v", err)
+		s.logger.Info("  List failed: %s", ErrorCause(err))
+		return 0, &StorageError{
+			Location:    LocationSecondary,
+			Operation:   "apply_retention",
+			Path:        s.basePath,
+			Err:         err,
+			IsCritical:  false,
+			Recoverable: true,
+		}
+	}
 	scope, err := applyRetentionHostScope("Secondary storage", retentionIdentity{hostname: s.hostname, aliases: s.hostAliases, serverID: s.serverID, thisRunArchive: s.thisRunArchive}, backups, s.logger)
 	if err != nil {
 		// See LocalStorage.ApplyRetention: a host that cannot name itself does not
@@ -846,13 +859,26 @@ func (s *SecondaryStorage) pruneOrphanLogs(ctx context.Context, backups []*types
 // empty and silently disable the whole mechanism on this backend, with no other
 // symptom. Both values are taken from ONE manifest read and each is written only
 // where nothing was resolved yet, so the two facts can never come from two files.
-func (s *SecondaryStorage) resolveRetentionOwners(ctx context.Context, backups []*types.BackupMetadata) {
+//
+// It returns the first error manifestOwnerFromLocalArchive returns (a manifest that could
+// not be read or parsed, a read that timed out, or errReadsStopped once one did): the
+// entries from there on were not inspected, and a caller that went on would judge them
+// on their file names. Only a manifest that is truly missing leaves the name to decide.
+func (s *SecondaryStorage) resolveRetentionOwners(ctx context.Context, backups []*types.BackupMetadata) error {
 	timeout := fsIoTimeout(s.config)
 	for _, b := range backups {
 		if b == nil {
 			continue
 		}
-		hostname, serverID := manifestOwnerFromLocalArchive(ctx, b.BackupFile, timeout, &s.reads)
+		hostname, serverID, err := manifestOwnerFromLocalArchive(ctx, b.BackupFile, timeout, &s.reads)
+		if err != nil {
+			var unusable *manifestUnusableError
+			if errors.As(err, &unusable) && unusable.detail != "" {
+				s.logger.Debug("Secondary Storage: owner lookup - %s: %s", filepath.Base(b.BackupFile), unusable.detail)
+			}
+			s.logger.Debug("Secondary Storage: owner lookup - %s not inspected: %v", filepath.Base(b.BackupFile), err)
+			return err
+		}
 		if strings.TrimSpace(b.Hostname) == "" {
 			b.Hostname = hostname
 		}
@@ -860,6 +886,7 @@ func (s *SecondaryStorage) resolveRetentionOwners(ctx context.Context, backups [
 			b.ServerID = serverID
 		}
 	}
+	return nil
 }
 
 // applyGFSRetention applies GFS (Grandfather-Father-Son) retention policy
@@ -901,7 +928,10 @@ func (s *SecondaryStorage) GetStats(ctx context.Context) (stats *StorageStats, e
 
 	// Only this host's backups are counted: the listing matches every hostname, and
 	// List reads no manifest, so the owners are looked up as retention looks them up.
-	s.resolveRetentionOwners(ctx, backups)
+	if err := s.resolveRetentionOwners(ctx, backups); err != nil {
+		s.logger.Debug("Secondary Storage: stats - unavailable, the owners of the backups were not read: %v", err)
+		return nil, err
+	}
 	stats = ownedStorageStats(backups, retentionIdentity{hostname: s.hostname, aliases: s.hostAliases, serverID: s.serverID})
 	s.logger.Debug("Secondary Storage: stats - %d of %d listed backups are this host's", stats.TotalBackups, stats.ListedBackups)
 

@@ -19,7 +19,7 @@ var readBundleManifest = manifestFromBundle
 
 // errReadsStopped is why a manifest was not read: an earlier read of this location was
 // abandoned in the run.
-var errReadsStopped = errors.New("an earlier read of this location was abandoned")
+var errReadsStopped = errors.New("an earlier read of this location timed out")
 
 // readGate keeps the best-effort manifest reads of ONE location from piling up. A read
 // the bound abandons leaves its worker parked on a slot of the process-wide limiter the

@@ -204,9 +204,7 @@ func TestLocalStorageListSkipsStandaloneWhenBundleExists(t *testing.T) {
 	if err := os.WriteFile(standalone, []byte("standalone"), 0o600); err != nil {
 		t.Fatalf("write standalone: %v", err)
 	}
-	if err := os.WriteFile(bundle, []byte("bundle"), 0o600); err != nil {
-		t.Fatalf("write bundle: %v", err)
-	}
+	writeBundleWithManifest(t, bundle, `{"hostname":"node"}`)
 
 	backups, err := local.List(context.Background())
 	if err != nil {
@@ -607,12 +605,12 @@ func TestLocalStorageLoadMetadataFromBundleParseError(t *testing.T) {
 	header := &tar.Header{
 		Name: "node-backup-20240101-010101.tar.zst.metadata",
 		Mode: 0o600,
-		Size: int64(len("not-json")),
+		Size: int64(len("{not-json")),
 	}
 	if err := tw.WriteHeader(header); err != nil {
 		t.Fatalf("write header: %v", err)
 	}
-	if _, err := tw.Write([]byte("not-json")); err != nil {
+	if _, err := tw.Write([]byte("{not-json")); err != nil {
 		t.Fatalf("write body: %v", err)
 	}
 	if err := tw.Close(); err != nil {

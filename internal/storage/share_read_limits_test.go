@@ -179,11 +179,7 @@ func TestLocalAttributionStopsAfterTheFirstAbandonedRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if _, err := l.List(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	}
+	wantTimeoutThenStopped(t, func() error { _, err := l.List(context.Background()); return err })
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("the manifest reader ran %d times after the first one hung, want 1", got)
 	}
