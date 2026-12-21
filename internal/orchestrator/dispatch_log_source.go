@@ -64,7 +64,8 @@ func replaced(err error) bool { return errors.Is(err, safefs.ErrNotRegular) }
 
 // privateCopy writes the log to a new file in a private directory (0700, the log's base
 // name) for a consumer that takes a path, and returns that path with the function that
-// removes the directory. The open must have succeeded.
+// removes the directory. The open must have succeeded. A MkdirTemp that times out and
+// completes later leaves its empty directory behind, which nothing removes.
 func (s *dispatchSource) privateCopy() (string, func(), error) {
 	// The directory is made under os.TempDir(), so a timeout names that folder, not the log.
 	dir, err := safefs.Run(context.Background(), "logmkdir", os.TempDir(), s.timeout, func() (string, error) {
