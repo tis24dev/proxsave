@@ -625,7 +625,7 @@ func TestLocalStorageLoadMetadataFromBundleParseError(t *testing.T) {
 	}
 }
 
-func TestLocalStorageLoadMetadataFromBundleFallsBackToStat(t *testing.T) {
+func TestLocalStorageLoadMetadataOfABundleFallsBackToStat(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
