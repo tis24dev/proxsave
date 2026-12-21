@@ -917,10 +917,10 @@ func migrateLegacyCronEntries(ctx context.Context, baseDir, execPath string, boo
 		return "", false
 	}
 
-	newCommandToken := "/usr/local/bin/proxsave"
+	newCommandToken := goEntrypointPath
 	if _, err := os.Stat(newCommandToken); err != nil {
 		// proxsave symlink missing: fall back to the known Go binary (execPath),
-		// not /usr/local/bin/proxmox-backup — that path may resolve to an unrelated
+		// not the legacy proxmox-backup symlink beside it — that path may resolve to an unrelated
 		// PBS binary and we must never schedule that as root in cron.
 		fallback := strings.TrimSpace(execPath)
 		if fallback == "" {
@@ -1115,8 +1115,8 @@ func dropCanonicalCronLines(lines, correctPaths []string) []string {
 // entrypoint, preserving the schedule and args. Every other line is byte-preserved. Used
 // on upgrade BEFORE the legacy symlink is removed so no cron line is left orphaned (F10-03).
 func repointLegacyCronLines(lines []string) ([]string, bool) {
-	const legacy = "/usr/local/bin/proxmox-backup"
-	const canonical = "/usr/local/bin/proxsave"
+	legacy := filepath.Join(filepath.Dir(goEntrypointPath), "proxmox-backup")
+	canonical := goEntrypointPath
 	out := make([]string, len(lines))
 	changed := false
 	for i, line := range lines {
