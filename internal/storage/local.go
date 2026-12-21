@@ -280,7 +280,7 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 		if safefs.IsAbandoned(statErr) {
 			// A stat abandoned by its bound parks a worker on the shared limiter: the
 			// listing stops here, as the secondary one does, and the location is not read again.
-			l.reads.note(statErr)
+			// The manifest gate is not touched: a stat of the listing is not a manifest read.
 			l.reads.noteListing(statErr)
 			return nil, statErr
 		}
@@ -297,7 +297,6 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 				_, err := safefs.Stat(ctx, bundlePath, timeout)
 				if safefs.IsAbandoned(err) {
 					// The same bound as the archive stat above: the listing stops here.
-					l.reads.note(err)
 					l.reads.noteListing(err)
 					return nil, err
 				}

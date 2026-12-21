@@ -248,3 +248,47 @@ func TestListDoesNotRepeatAnAbandonedBundleStat(t *testing.T) {
 		})
 	}
 }
+
+// A stat of the listing that its bound abandoned stops the listing and nothing else: the
+// manifest gate, which governs the manifest reads, stays open, on both stats the local
+// listing makes (the archive and the bundle beside it), as on the secondary listing.
+func TestAnAbandonedListingStatLeavesTheManifestGateOpen(t *testing.T) {
+	for _, suffix := range []string{".tar.zst", ".bundle.tar"} {
+		t.Run(suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			plantArchives(t, dir, 2, false)
+			cfg := &config.Config{BackupPath: dir, SecondaryPath: dir, FsIoTimeoutSeconds: 1, BundleAssociatedFiles: true}
+			l, err := NewLocalStorage(cfg, newTestLogger(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewSecondaryStorage(cfg, newTestLogger(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			release := make(chan struct{})
+			restore := safefs.SetOsStatForTest(func(p string) (os.FileInfo, error) {
+				if strings.HasSuffix(p, suffix) {
+					calls.Add(1)
+					<-release
+				}
+				return os.Stat(p)
+			})
+			t.Cleanup(func() { close(release); time.Sleep(50 * time.Millisecond); restore() })
+
+			if _, err := l.List(context.Background()); !errors.Is(err, safefs.ErrTimeout) {
+				t.Fatalf("local List err = %v, want the abandoned stat", err)
+			}
+			if _, err := s.List(context.Background()); !errors.Is(err, safefs.ErrTimeout) {
+				t.Fatalf("secondary List err = %v, want the abandoned stat", err)
+			}
+			if l.reads.listingStopped() == nil || s.reads.listingStopped() == nil {
+				t.Fatal("the abandoned stat did not stop the listing")
+			}
+			if !l.reads.open() || !s.reads.open() {
+				t.Fatalf("an abandoned stat of the listing closed the manifest gate (local open=%v, secondary open=%v)", l.reads.open(), s.reads.open())
+			}
+		})
+	}
+}
