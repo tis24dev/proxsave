@@ -222,6 +222,11 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// An earlier listing of this location abandoned a stat: the same path would park one more
+	// worker on the shared limiter, so nothing is read or statted again, the directory included.
+	if stopped := l.reads.listingStopped(); stopped != nil {
+		return nil, stopped
+	}
 
 	// Find all backup files (legacy "proxmox-backup-*.tar.*" or new "*-backup-*.tar*")
 	globPatterns := []string{
@@ -274,6 +279,7 @@ func (l *LocalStorage) List(ctx context.Context) (backups []*types.BackupMetadat
 			// A stat abandoned by its bound parks a worker on the shared limiter: the
 			// listing stops here, as the secondary one does, and the location is not read again.
 			l.reads.note(statErr)
+			l.reads.noteListing(statErr)
 			return nil, statErr
 		}
 		if statErr == nil && plantedBackupName(info.Mode()) {

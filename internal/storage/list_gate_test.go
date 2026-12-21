@@ -1,0 +1,175 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tis24dev/proxsave/internal/config"
+	"github.com/tis24dev/proxsave/internal/safefs"
+	"github.com/tis24dev/proxsave/internal/types"
+)
+
+// listFunc is List of either location, so the same cases run on both.
+type listFunc func(context.Context) ([]*types.BackupMetadata, error)
+
+func listingGateCases(t *testing.T, dir string) map[string]listFunc {
+	t.Helper()
+	l, err := NewLocalStorage(&config.Config{BackupPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewSecondaryStorage(&config.Config{SecondaryPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]listFunc{"local": l.List, "secondary": s.List}
+}
+
+// After a listing abandoned a stat of an archive, the next listings of the same
+// location return that error at once and do not stat the archive again: each repeat
+// would park one more worker on the shared limiter.
+func TestListDoesNotRepeatAnAbandonedArchiveStat(t *testing.T) {
+	for name := range listingGateCases(t, t.TempDir()) {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantArchives(t, dir, 3, false)
+			list := listingGateCases(t, dir)[name]
+			calls := hangStat(t, ".tar.zst")
+
+			_, first := list(context.Background())
+			if first == nil || !errors.Is(first, safefs.ErrTimeout) {
+				t.Fatalf("first list err = %v, want the abandoned stat", first)
+			}
+			for i := 2; i <= 3; i++ {
+				start := time.Now()
+				_, err := list(context.Background())
+				if err == nil || err.Error() != first.Error() {
+					t.Fatalf("list %d err = %v, want the first one: %v", i, err, first)
+				}
+				if took := time.Since(start); took > 500*time.Millisecond {
+					t.Fatalf("list %d took %s, want an immediate return", i, took)
+				}
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("%d archive stats hung, want 1", got)
+			}
+		})
+	}
+}
+
+// A hung sidecar closes the manifest gate and nothing else: it must not stop the listing.
+func TestAHungSidecarDoesNotStopTheListing(t *testing.T) {
+	var g readGate
+	g.note(&safefs.TimeoutError{Op: "stat", Path: "x.metadata", Timeout: time.Second})
+	if g.open() {
+		t.Fatal("the manifest gate stayed open after an abandoned read")
+	}
+	if err := g.listingStopped(); err != nil {
+		t.Fatalf("a hung sidecar stopped the listing: %v", err)
+	}
+
+	dir := t.TempDir()
+	plantArchives(t, dir, 1, false)
+	l, err := NewLocalStorage(&config.Config{BackupPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hangStat(t, ".metadata")
+	for i := 1; i <= 2; i++ {
+		if _, err := l.List(context.Background()); err != nil {
+			t.Fatalf("list %d with a hung sidecar: %v", i, err)
+		}
+	}
+	if err := l.reads.listingStopped(); err != nil {
+		t.Fatalf("a hung sidecar stopped the listing: %v", err)
+	}
+}
+
+// A cancelled context is the run ending, not a path that stopped answering.
+func TestACancelledListingDoesNotStopTheNextOne(t *testing.T) {
+	var g readGate
+	g.noteListing(context.Canceled)
+	if err := g.listingStopped(); err != nil {
+		t.Fatalf("a cancelled context stopped the listing: %v", err)
+	}
+}
+
+// With bundling on, the probe for a bundle beside each archive is a stat of its own: once the
+// listing stopped it must not run either, on either location.
+func TestStoppedListingDoesNotProbeForBundles(t *testing.T) {
+	for _, name := range []string{"local", "secondary"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantArchives(t, dir, 3, false)
+			l, err := NewLocalStorage(&config.Config{BackupPath: dir, FsIoTimeoutSeconds: 1, BundleAssociatedFiles: true}, newTestLogger(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewSecondaryStorage(&config.Config{SecondaryPath: dir, FsIoTimeoutSeconds: 1, BundleAssociatedFiles: true}, newTestLogger(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			list := map[string]listFunc{"local": l.List, "secondary": s.List}[name]
+
+			var hung, archives atomic.Int32
+			release := make(chan struct{})
+			restore := safefs.SetOsStatForTest(func(p string) (os.FileInfo, error) {
+				switch {
+				case strings.HasSuffix(p, ".tar.zst") && archives.Add(1) == 1,
+					strings.HasSuffix(p, ".bundle.tar") && archives.Load() > 0:
+					hung.Add(1)
+					<-release
+				}
+				return os.Stat(p)
+			})
+			t.Cleanup(func() { close(release); time.Sleep(50 * time.Millisecond); restore() })
+
+			for i := 1; i <= 3; i++ {
+				if _, err := list(context.Background()); !errors.Is(err, safefs.ErrTimeout) {
+					t.Fatalf("list %d err = %v, want the abandoned stat", i, err)
+				}
+			}
+			if got := hung.Load(); got != 1 {
+				t.Fatalf("%d stats hung over 3 listings, want 1", got)
+			}
+		})
+	}
+}
+
+// After an abandoned archive stat nothing is read again, the directory included: with the
+// archives gone a later List still returns the saved error.
+func TestListingGateIsCheckedBeforeAnyDirectoryRead(t *testing.T) {
+	for name := range listingGateCases(t, t.TempDir()) {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			plantArchives(t, dir, 3, false)
+			list := listingGateCases(t, dir)[name]
+			hangStat(t, ".tar.zst")
+			_, first := list(context.Background())
+			if first == nil {
+				t.Fatal("the first listing did not fail")
+			}
+			ents, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range ents {
+				if strings.HasSuffix(e.Name(), ".tar.zst") {
+					if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			got, err := list(context.Background())
+			if err == nil || err.Error() != first.Error() || got != nil {
+				t.Fatalf("later list = %d backups, %v; want nil and %v", len(got), err, first)
+			}
+		})
+	}
+}

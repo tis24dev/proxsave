@@ -30,6 +30,11 @@ var errReadsStopped = errors.New("an earlier read of this location was abandoned
 type readGate struct {
 	mu      sync.Mutex
 	stopped bool
+	// listErr is the abandoned archive stat that stopped the listing of this
+	// location. It is a state of its own: a hung sidecar closes the manifest gate
+	// above, never this one, because a sidecar read does not park a stat of the
+	// listing.
+	listErr error
 }
 
 // open reports whether this location may still be read.
@@ -51,6 +56,33 @@ func (g *readGate) note(err error) {
 	g.mu.Lock()
 	g.stopped = true
 	g.mu.Unlock()
+}
+
+// noteListing records err as the reason the listing of this location stopped, when
+// err is a stat abandoned by its time bound. The first one is kept. A cancelled context
+// is the run ending, not a path that stopped answering, and the listing checks it itself.
+func (g *readGate) noteListing(err error) {
+	if g == nil || err == nil || !errors.Is(err, safefs.ErrTimeout) {
+		return
+	}
+	g.mu.Lock()
+	if g.listErr == nil {
+		g.listErr = err
+	}
+	g.mu.Unlock()
+}
+
+// listingStopped returns the error that stopped the listing of this location, nil
+// while it may still run. A listing that returns it does not stat the archives again,
+// so one dead path holds at most one worker of the shared limiter, as the manifest
+// gate does for the reads.
+func (g *readGate) listingStopped() error {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.listErr
 }
 
 // plantedBackupName reports whether a listed entry of a backup location is something no

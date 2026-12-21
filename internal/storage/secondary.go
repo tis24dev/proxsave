@@ -513,6 +513,11 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// An earlier listing of this location abandoned a stat: the same path would park one more
+	// worker on the shared limiter, so nothing is read or statted again, the directory included.
+	if stopped := s.reads.listingStopped(); stopped != nil {
+		return nil, stopped
+	}
 
 	// Find all backup files (legacy + Go naming)
 	globPatterns := []string{
@@ -605,6 +610,7 @@ func (s *SecondaryStorage) List(ctx context.Context) (backups []*types.BackupMet
 		stat, err := safefs.Stat(ctx, match, timeout)
 		if err != nil {
 			if safefs.IsAbandoned(err) {
+				s.reads.noteListing(err)
 				return nil, err
 			}
 			if os.IsNotExist(err) {
