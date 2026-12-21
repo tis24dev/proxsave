@@ -1855,11 +1855,11 @@ func inodeOf(fi os.FileInfo) (dev, ino uint64) {
 	return 0, 0
 }
 
-// requireSealedName looks at the name of the temp once more, while sealUploadTemp still
-// holds the file open (a name can get another inode number once nothing holds it, on FUSE
-// or CIFS), right before the rename, and requires it to still be the file sealUploadTemp opened: a regular file (cause "not a
-// regular file") with the same device and inode (cause "replaced before it was published").
-// The caller removes the name in both refusals.
+// requireSealedName looks at the name of the temp once more, right before the rename and
+// while sealUploadTemp still holds the file open (on FUSE or CIFS a name can get another
+// inode number once nothing holds it), and requires it to still be the file sealUploadTemp
+// opened: a regular file (cause "not a regular file") with the same device and inode
+// (cause "replaced before it was published"). rcloneCopy removes the name in both refusals.
 func (c *CloudStorage) requireSealedName(ctx context.Context, temp string, sealed os.FileInfo) error {
 	now, err := safefs.Lstat(ctx, temp, c.uploadLimit())
 	if err != nil {
