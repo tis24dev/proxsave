@@ -318,6 +318,17 @@ func (s *SecondaryStorage) countBackups(ctx context.Context) int {
 	return len(backups)
 }
 
+// secondaryStatTemp is the fstat of the temp file before the rename; a seam so a test can park it.
+var secondaryStatTemp = func(f *os.File) (os.FileInfo, error) { return f.Stat() }
+
+// secondaryLstatDest is the lstat of the destination after the rename; a seam so a test
+// can make it fail.
+var secondaryLstatDest = safefs.Lstat
+
+// errDestinationReplaced is why a copy that was renamed into place is reported as failed:
+// what sits at the destination is no longer the file this copy wrote.
+var errDestinationReplaced = errors.New("destination was replaced during the copy")
+
 // secondaryCloseSourceFile closes the read source after a copy. It is a seam so
 // a test can prove that a close failure on the success path (after the
 // destination has been durably renamed) is treated as best-effort read-side
@@ -469,6 +480,18 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 	// closed here. ChtimesHeld keeps it reachable until its syscall returns, and the
 	// finalizer closes it after that.
 	abandoned := safefs.IsAbandoned(modeErr) || safefs.IsAbandoned(timesErr)
+	// The identity of the temp file, taken from its own descriptor: after the rename the
+	// destination must still be this inode, not whatever the share's writer put there.
+	tempInfo, statErr := safefs.Run(ctx, "secondary-stat-temp", tempName, to, func() (os.FileInfo, error) {
+		return secondaryStatTemp(tf)
+	})
+	if statErr != nil {
+		s.logger.Debug("Secondary storage: unable to stat the temporary file %s before the rename: %v", tempName, statErr)
+		if abandoned || safefs.IsAbandoned(statErr) {
+			tempFile = nil // an abandoned worker may still hold the descriptor
+		}
+		return statErr
+	}
 	if !abandoned {
 		_, closeErr := safefs.Run(ctx, "secondary-close-temp", tempName, to, func() (struct{}, error) {
 			secondaryWorkerHook("close", tf)
@@ -486,6 +509,23 @@ func (s *SecondaryStorage) copyFile(ctx context.Context, src, dest string, modeF
 		return fmt.Errorf("failed to finalize copy to %s: %w", dest, err)
 	}
 	tempName = ""
+	// A rename moves whatever stood at the temp name, a symlink a writer of the share
+	// swapped in included: the destination is only a copy if it is the regular file
+	// whose descriptor this function wrote.
+	destInfo, lstatErr := secondaryLstatDest(ctx, dest, to)
+	if lstatErr != nil {
+		s.logger.Debug("Secondary storage: unable to verify %s after the rename: %v", dest, lstatErr)
+		if errors.Is(lstatErr, fs.ErrNotExist) {
+			return errDestinationReplaced
+		}
+		// A timeout or any other failure: the copy cannot be confirmed, so it is not reported as done.
+		return lstatErr
+	}
+	if !destInfo.Mode().IsRegular() || !os.SameFile(tempInfo, destInfo) {
+		s.logger.Debug("Secondary storage: %s is not the file written to the temporary file (mode %v, same inode as the temporary file: %t)",
+			dest, destInfo.Mode().Type(), os.SameFile(tempInfo, destInfo))
+		return errDestinationReplaced
+	}
 	if modeErr != nil && modeFailed != nil {
 		modeFailed(dest, modeErr)
 	}

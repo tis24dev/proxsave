@@ -3,14 +3,18 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"github.com/tis24dev/proxsave/internal/logging"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/tis24dev/proxsave/internal/config"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"github.com/tis24dev/proxsave/internal/types"
 )
 
@@ -147,8 +151,19 @@ func TestSecondaryCopyFileMirrorsModeAndTimeOnTheTempDescriptor(t *testing.T) {
 	}
 	s.fsInfo = &FilesystemInfo{Path: dir, Type: FilesystemExt4}
 	dest := filepath.Join(dir, "out")
+	// The swap rides the rename into place: the copy is either refused for it, or what
+	// sits at the destination is the regular file with the payload, never the link.
 	if err := s.copyFile(context.Background(), src, dest, nil); err != nil {
-		t.Fatalf("copyFile: %v", err)
+		if !errors.Is(err, errDestinationReplaced) {
+			t.Fatalf("copyFile: %v", err)
+		}
+	} else {
+		if fi, err := os.Lstat(dest); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("the copy was reported as done but the destination is not a regular file: %v (%v)", fi, err)
+		}
+		if b, _ := os.ReadFile(dest); string(b) != "payload" {
+			t.Fatalf("the destination holds %q, want the payload", b)
+		}
 	}
 	if fi, err := os.Stat(victim); err != nil || fi.Mode().Perm() != 0o644 || !fi.ModTime().Equal(old) {
 		t.Fatalf("the file behind the planted link was touched: mode %v mtime %v (%v)", fi.Mode().Perm(), fi.ModTime(), err)
@@ -201,4 +216,179 @@ func swapTempForSymlinkBeforeModeStep(t *testing.T, dir, victim string) (restore
 		return prev(f, mode)
 	}
 	return func() { secondaryFchmod = prev }
+}
+
+// The planted symlink that rode the rename is what the copy reports, with the exact cause.
+func TestSecondaryCopyFileRefusesADestinationThatWasReplaced(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, []byte("payload"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(swapTempForSymlinkBeforeModeStep(t, dir, victim))
+
+	s, err := NewSecondaryStorage(&config.Config{SecondaryEnabled: true, SecondaryPath: dir}, newTestLogger(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.fsInfo = &FilesystemInfo{Path: dir, Type: FilesystemExt4}
+	err = s.copyFile(context.Background(), src, filepath.Join(dir, "out"), nil)
+	if err == nil || err.Error() != "destination was replaced during the copy" {
+		t.Fatalf("copyFile err = %v, want the destination replaced cause", err)
+	}
+}
+
+// A regular file put under the temp name is not a symlink, and only its identity tells it
+// from the file this copy wrote.
+func TestSecondaryCopyFileRefusesADifferentRegularFileAtTheDestination(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, []byte("payload"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	prev := secondaryFchmod
+	secondaryFchmod = func(f *os.File, mode os.FileMode) error {
+		path := f.Name()
+		if filepath.Dir(path) == dir && strings.HasPrefix(filepath.Base(path), ".tmp-") {
+			if err := os.Remove(path); err != nil {
+				t.Error(err)
+			}
+			if err := os.WriteFile(path, []byte("forged"), 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+		return prev(f, mode)
+	}
+	t.Cleanup(func() { secondaryFchmod = prev })
+
+	s, err := NewSecondaryStorage(&config.Config{SecondaryEnabled: true, SecondaryPath: dir}, newTestLogger(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.fsInfo = &FilesystemInfo{Path: dir, Type: FilesystemExt4}
+	err = s.copyFile(context.Background(), src, filepath.Join(dir, "out"), nil)
+	if !errors.Is(err, errDestinationReplaced) {
+		t.Fatalf("copyFile err = %v, want the destination replaced cause", err)
+	}
+}
+
+func newCopyFixture(t *testing.T) (s *SecondaryStorage, src, dest string) {
+	t.Helper()
+	dir := t.TempDir()
+	src = filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, []byte("payload"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewSecondaryStorage(&config.Config{SecondaryEnabled: true, SecondaryPath: dir, FsIoTimeoutSeconds: 1}, newTestLogger(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.fsInfo = &FilesystemInfo{Path: dir, Type: FilesystemExt4}
+	return s, src, filepath.Join(dir, "out")
+}
+
+// A destination that is gone after the rename was replaced; any other failure of the check
+// leaves the copy unconfirmed and is the cause of its failure.
+func TestSecondaryCopyFileLstatFailureAfterTheRename(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		replaced bool
+	}{
+		{"gone", &os.PathError{Op: "lstat", Path: "out", Err: syscall.ENOENT}, true},
+		{"timeout", &safefs.TimeoutError{Op: "lstat", Path: "out", Timeout: time.Second}, false},
+		{"io", &os.PathError{Op: "lstat", Path: "out", Err: syscall.EIO}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, src, dest := newCopyFixture(t)
+			prev := secondaryLstatDest
+			secondaryLstatDest = func(context.Context, string, time.Duration) (os.FileInfo, error) { return nil, tc.err }
+			t.Cleanup(func() { secondaryLstatDest = prev })
+			err := s.copyFile(context.Background(), src, dest, nil)
+			if tc.replaced {
+				if !errors.Is(err, errDestinationReplaced) {
+					t.Fatalf("err = %v, want the destination replaced cause", err)
+				}
+				return
+			}
+			if err == nil || errors.Is(err, errDestinationReplaced) || !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v, want the lstat error itself as cause", err)
+			}
+		})
+	}
+}
+
+// The temp stat that fails while a chmod/chtimes worker was abandoned must not close the
+// descriptor that worker still holds.
+func TestSecondaryCopyFileStatFailureDoesNotCloseADescriptorAnAbandonedWorkerHolds(t *testing.T) {
+	s, src, dest := newCopyFixture(t)
+	release, exited := make(chan struct{}), make(chan struct{})
+	var parked, closedWhileParked atomic.Bool
+	prevHook := secondaryWorkerHook
+	secondaryWorkerHook = func(op string, f *os.File) {
+		switch op {
+		case "chtimes":
+			parked.Store(true)
+			<-release
+			parked.Store(false)
+			close(exited)
+		case "close":
+			if parked.Load() {
+				closedWhileParked.Store(true)
+			}
+		}
+	}
+	prevStat := secondaryStatTemp
+	secondaryStatTemp = func(*os.File) (os.FileInfo, error) { return nil, syscall.EIO }
+	t.Cleanup(func() {
+		close(release)
+		<-exited // the abandoned worker has returned: nothing reads the seams any more
+		secondaryWorkerHook, secondaryStatTemp = prevHook, prevStat
+	})
+
+	err := s.copyFile(context.Background(), src, dest, nil)
+	if !errors.Is(err, syscall.EIO) {
+		t.Fatalf("err = %v, want the stat error", err)
+	}
+	if closedWhileParked.Load() {
+		t.Fatal("the descriptor was closed while the abandoned chtimes worker still held it")
+	}
+}
+
+// A temp stat that is itself abandoned leaves a worker on the descriptor: it is not closed under it.
+func TestSecondaryCopyFileAbandonedTempStatDoesNotCloseTheDescriptor(t *testing.T) {
+	s, src, dest := newCopyFixture(t)
+	release, exited := make(chan struct{}), make(chan struct{})
+	var parked, closedWhileParked atomic.Bool
+	prevHook, prevStat := secondaryWorkerHook, secondaryStatTemp
+	secondaryWorkerHook = func(op string, _ *os.File) {
+		if op == "close" && parked.Load() {
+			closedWhileParked.Store(true)
+		}
+	}
+	secondaryStatTemp = func(f *os.File) (os.FileInfo, error) {
+		parked.Store(true)
+		<-release
+		parked.Store(false)
+		close(exited)
+		return f.Stat()
+	}
+	t.Cleanup(func() {
+		close(release)
+		<-exited
+		secondaryWorkerHook, secondaryStatTemp = prevHook, prevStat
+	})
+
+	err := s.copyFile(context.Background(), src, dest, nil)
+	if !errors.Is(err, safefs.ErrTimeout) {
+		t.Fatalf("err = %v, want the timeout of the stat", err)
+	}
+	if closedWhileParked.Load() {
+		t.Fatal("the descriptor was closed while the abandoned stat worker still held it")
+	}
 }
