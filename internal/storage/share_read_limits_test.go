@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/tis24dev/proxsave/internal/backup"
 	"github.com/tis24dev/proxsave/internal/config"
+	"github.com/tis24dev/proxsave/internal/safefs"
 	"github.com/tis24dev/proxsave/internal/types"
 )
 
@@ -36,14 +38,19 @@ func TestManifestFromBundleNeverBlocksOnAFIFOOrFollowsASymlink(t *testing.T) {
 			t.Error("a FIFO was read as a bundle")
 		}
 	})
-	real := filepath.Join(dir, "real")
-	writeBundleWithManifest(t, real, `{"hostname":"h"}`)
-	link := filepath.Join(dir, "g-backup-20260101-000000.tar.zst"+bundleSuffix)
-	if err := os.Symlink("real", link); err != nil {
+	// The link target holds the entry the link name expects (the bundle written under
+	// the same basename in a subdirectory), so only the symlink itself can refuse it.
+	name := "g-backup-20260101-000000.tar.zst" + bundleSuffix
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manifestFromBundle(link); err == nil {
-		t.Fatal("a symlinked bundle was read")
+	writeBundleWithManifest(t, filepath.Join(dir, "sub", name), `{"hostname":"h"}`)
+	link := filepath.Join(dir, name)
+	if err := os.Symlink(filepath.Join("sub", name), link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manifestFromBundle(link); !errors.Is(err, safefs.ErrNotRegular) {
+		t.Fatalf("a symlinked bundle: err = %v, want safefs.ErrNotRegular", err)
 	}
 }
 
