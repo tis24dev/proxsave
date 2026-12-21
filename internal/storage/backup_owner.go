@@ -939,7 +939,10 @@ func manifestFromBundle(bundlePath string) (*backup.Manifest, error) {
 		if backup.IsJSONPayload(data) {
 			return nil, backup.NewManifestParseError(fmt.Sprintf("parse manifest from bundle %s: %v", filepath.Base(bundlePath), decodeErr))
 		}
-		host, _, _ := backup.OwnerFromManifestBytesStrict(data)
+		host, _, ownerErr := backup.OwnerFromManifestBytesStrict(data)
+		if ownerErr != nil {
+			return nil, ownerErr
+		}
 		return &backup.Manifest{Hostname: host}, nil
 	}
 }

@@ -86,6 +86,29 @@ func TestManifestFromBundleRefusesAManifestAboveTheCap(t *testing.T) {
 	}
 }
 
+// A legacy entry whose line the scanner cannot read is an error, as the JSON form is, and
+// a legacy entry with short lines still names its host.
+func TestManifestFromBundleReturnsTheLegacyScannerError(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"after":  "HOSTNAME=other\n" + strings.Repeat("x", 70000) + "\n",
+		"before": strings.Repeat("x", 70000) + "\nHOSTNAME=other\n",
+	} {
+		bundle := filepath.Join(dir, name+"-backup-20260101-000000.tar.zst"+bundleSuffix)
+		writeBundleWithManifest(t, bundle, body)
+		m, err := manifestFromBundle(bundle)
+		var parseErr *backup.ManifestParseError
+		if !errors.As(err, &parseErr) {
+			t.Fatalf("%s: = %+v, %v; want a ManifestParseError", name, m, err)
+		}
+	}
+	ok := filepath.Join(dir, "g-backup-20260101-000000.tar.zst"+bundleSuffix)
+	writeBundleWithManifest(t, ok, "HOSTNAME=g\nCOMPRESSION_TYPE=zstd\n")
+	if m, err := manifestFromBundle(ok); err != nil || m.Hostname != "g" {
+		t.Fatalf("a short-line legacy manifest must load: %v %+v", err, m)
+	}
+}
+
 func TestRunCommandCappedRefusesOneByteOverTheCap(t *testing.T) {
 	_, err := runCommandCapped(context.Background(), 1000, "sh", "-c", "head -c 1001 /dev/zero | tr '\\0' a")
 	if !errors.Is(err, safefs.ErrTooLarge) {

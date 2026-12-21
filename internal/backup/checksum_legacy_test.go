@@ -155,6 +155,15 @@ func TestOwnerFromManifestBytesStrict(t *testing.T) {
 	if host, id, err := OwnerFromManifestBytesStrict([]byte("HOSTNAME=legacy\nCOMPRESSION_TYPE=zstd\n")); err != nil || host != "legacy" || id != "" {
 		t.Fatalf("legacy = %q %q %v", host, id, err)
 	}
+	for _, payload := range []string{
+		"HOSTNAME=other\n" + strings.Repeat("x", 70000) + "\n",
+		strings.Repeat("x", 70000) + "\nHOSTNAME=other\n",
+	} {
+		host, id, err := OwnerFromManifestBytesStrict([]byte(payload))
+		if _, ok := errors.AsType[*ManifestParseError](err); !ok || host != "" || id != "" {
+			t.Fatalf("overlong legacy line = %q %q %v; want a ManifestParseError", host, id, err)
+		}
+	}
 	for _, payload := range []string{`{"hostname":"other"`, "  \n{"} {
 		host, id, err := OwnerFromManifestBytesStrict([]byte(payload))
 		if _, ok := errors.AsType[*ManifestParseError](err); !ok || host != "" || id != "" {

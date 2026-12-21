@@ -20,6 +20,11 @@ const brokenOldest = "pve-backup-20250101-100000"
 
 func newBrokenManifestCloud(t *testing.T, out *bytes.Buffer, calls *[]commandCall) *CloudStorage {
 	t.Helper()
+	return newBrokenManifestCloudBody(t, out, calls, `{"hostname":"other"`)
+}
+
+func newBrokenManifestCloudBody(t *testing.T, out *bytes.Buffer, calls *[]commandCall, body string) *CloudStorage {
+	t.Helper()
 	logger := logging.New(types.LogLevelDebug, false)
 	logger.SetOutput(out)
 	cs, err := NewCloudStorage(&config.Config{CloudEnabled: true, CloudRemote: "gdrive"}, logger, "pve")
@@ -41,11 +46,39 @@ func newBrokenManifestCloud(t *testing.T, out *bytes.Buffer, calls *[]commandCal
 		// The oldest archive's manifest is truncated JSON naming another host; the others
 		// have none that can be read.
 		if args[0] == "cat" && strings.Contains(args[len(args)-1], brokenOldest+".tar.zst.metadata") {
-			return []byte(`{"hostname":"other"`), nil
+			return []byte(body), nil
 		}
 		return nil, nil
 	}
 	return cs
+}
+
+// A legacy manifest with a line the scanner cannot read is as unusable as a truncated JSON
+// one: the host it names is not lost to the file name, and the pass deletes nothing.
+func TestCloudRetentionStopsOnALegacyManifestWithAnOverlongLine(t *testing.T) {
+	for name, body := range map[string]string{
+		"line after":  "HOSTNAME=other\n" + strings.Repeat("x", 70000) + "\n",
+		"line before": strings.Repeat("x", 70000) + "\nHOSTNAME=other\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			var calls []commandCall
+			cs := newBrokenManifestCloudBody(t, &out, &calls, body)
+			deleted, err := cs.ApplyRetention(context.Background(), RetentionConfig{Policy: "simple", MaxBackups: 1})
+			want := "manifest " + brokenOldest + ".tar.zst.metadata could not be parsed"
+			if err == nil || deleted != 0 || ErrorCause(err) != want {
+				t.Fatalf("ApplyRetention = %d, %v (cause %q); want nothing deleted and %q", deleted, err, ErrorCause(err), want)
+			}
+			for _, call := range calls {
+				if strings.Contains(strings.Join(call.args, " "), "delete") {
+					t.Fatalf("a delete was issued: %+v", call)
+				}
+			}
+			if !strings.Contains(out.String(), "  List failed: "+want) {
+				t.Fatalf("the List failed line is missing:\n%s", out.String())
+			}
+		})
+	}
 }
 
 // Cloud retention attributes by the file name only when the manifest is not there. A

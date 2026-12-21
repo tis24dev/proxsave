@@ -273,7 +273,8 @@ func NewManifestParseError(detail string) *ManifestParseError {
 //
 // The error tells "the payload names nobody" from "the payload is broken". A payload whose first non-space byte is
 // a brace is JSON only, as in LoadManifest: a JSON error is returned (a *ManifestParseError)
-// and the legacy reader is never tried on it.
+// and the legacy reader is never tried on it. A legacy payload the scanner cannot read
+// (a line above the scanner limit) is a *ManifestParseError too.
 func OwnerFromManifestBytesStrict(data []byte) (hostname, serverID string, err error) {
 	var manifest Manifest
 	jsonErr := json.Unmarshal(data, &manifest)
@@ -287,7 +288,13 @@ func OwnerFromManifestBytesStrict(data []byte) (hostname, serverID string, err e
 	var legacy Manifest
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	if err := parseLegacyMetadata(scanner, &legacy); err != nil {
-		return "", "", nil
+		// A legacy payload that cannot be read is unusable, not empty: it is worded as
+		// LoadManifest words it (the JSON error and the legacy one), so every path agrees.
+		return "", "", &ManifestParseError{detail: fmt.Sprintf(
+			"failed to parse manifest as JSON (%v) and legacy metadata (parse legacy metadata: %v)",
+			jsonErr,
+			err,
+		)}
 	}
 	return strings.TrimSpace(legacy.Hostname), "", nil
 }
