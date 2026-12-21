@@ -67,15 +67,14 @@ func TestInstallCronSwitchReadsTheCrontabBack(t *testing.T) {
 			}
 			// PATH holds only this test's dir: the entrypoint cleanup scans every PATH
 			// directory for proxsave/proxmox-backup symlinks, so /usr/bin on PATH let a run
-			// as root remove the host's own. The fakes need cat and printf: linked in here.
-			for _, tool := range []string{"cat", "printf"} {
-				real, err := exec.LookPath(tool)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink(real, filepath.Join(bin, tool)); err != nil {
-					t.Fatal(err)
-				}
+			// as root remove the host's own. cat is the fakes' only external command (echo
+			// and printf are shell builtins): linked in here.
+			catPath, lookErr := exec.LookPath("cat")
+			if lookErr != nil {
+				t.Fatal(lookErr)
+			}
+			if err := os.Symlink(catPath, filepath.Join(bin, "cat")); err != nil {
+				t.Fatal(err)
 			}
 			t.Setenv("PATH", bin)
 
